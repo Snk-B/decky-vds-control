@@ -1,0 +1,42 @@
+name: Release VDS Control
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Python and JS syntax
+        run: |
+          python3 -m py_compile main.py
+          node --check dist/index.js
+
+      - name: Package Decky Loader ZIP
+        run: |
+          mkdir -p build/VDS-Control
+          cp plugin.json package.json main.py README.md LICENSE build/VDS-Control/
+          cp -r dist build/VDS-Control/
+          cd build
+          zip -r "../VDS-Control-${GITHUB_REF_NAME}.zip" VDS-Control
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP_FILE="VDS-Control-${GITHUB_REF_NAME}.zip"
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${ZIP_FILE}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "${ZIP_FILE}" \
+              --title "VDS Control ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
