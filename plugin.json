@@ -1,0 +1,11 @@
+{
+  "name": "VDS Control",
+  "author": "Davidson Braga",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["utility", "controller", "dualsense", "battery", "vds-mango"],
+    "description": "Painel completo para controles DualSense via vDS Mango: bateria customizavel na barra superior da Steam, audio do alto-falante com som de teste, HD-haptics, rumble, firmware e setup automatico.",
+    "image": ""
+  }
+}

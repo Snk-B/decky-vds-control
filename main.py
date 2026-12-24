@@ -1,0 +1,961 @@
+﻿import asyncio
+import fcntl
+import glob
+import json
+import math
+import os
+import pwd
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import threading
+import time
+import urllib.request
+import wave
+import decky
+
+SETTINGS_DIR = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR)
+SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
+FW_CACHE_FILE = os.path.join(SETTINGS_DIR, "fw_cache.json")
+CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
+VDS_SOCK = "/run/vdsd.sock"
+
+_SETTINGS_LOCK = threading.Lock()
+_LED_ANIM_LOCK = threading.Lock()
+_TRIGGER_TEST_LOCK = threading.Lock()
+_HW_INFO_CACHE = {"key": None, "data": {}}
+_FW_LAST_FAIL_TS = 0.0
+
+DEFAULT_SETTINGS = {
+    "show_in_header": True,
+    "show_percentage": True,
+    "low_battery_notify": True,
+    "new_controller_notify": True,
+    "low_battery_led_flash": True,
+    "color_theme": "traffic",          # "steam" | "traffic"
+    "yellow_threshold": 50,
+    "red_threshold": 20,
+    "header_position": "before_bell",  # "before_bell" | "before_net" | "before_clock"
+    "lightbar_color": "cyan",          # "cyan" | "ps5_blue" | "white" | "green" | "purple" | "red" | "off" | "steam_custom"
+    "lightbar_brightness": 100,        # 0..100 (%) synced with Steam
+    "lightbar_rgb": "0 210 185",       # "R G B" synced with Steam / preset
+}
+
+
+def _resolve_desktop_user():
+    """Dynamically resolve the logged-in desktop user & UID (Steam Deck, CachyOS, Bazzite, etc.)."""
+    for candidate in (os.environ.get("DECKY_USER"), getattr(decky, "DECKY_USER", None)):
+        if candidate and candidate != "root":
+            try:
+                pw = pwd.getpwnam(candidate)
+                if pw.pw_uid >= 1000:
+                    return pw.pw_name, pw.pw_uid
+            except KeyError:
+                pass
+
+    # Scan /run/user/<uid> for active PipeWire/PulseAudio session
+    best = None
+    for d in sorted(glob.glob("/run/user/*")):
+        base = os.path.basename(d)
+        if not base.isdigit():
+            continue
+        uid = int(base)
+        if uid < 1000:
+            continue
+        try:
+            pw = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        if os.path.exists(os.path.join(d, "pipewire-0")) or os.path.isdir(os.path.join(d, "pulse")):
+            return pw.pw_name, uid
+        if best is None:
+            best = (pw.pw_name, uid)
+    if best:
+        return best
+    return None, os.getuid()
+
+
+def _get_user_audio_env(uid=None):
+    env = os.environ.copy()
+    if uid is None:
+        _, uid = _resolve_desktop_user()
+    runtime_dir = f"/run/user/{uid}"
+    if os.path.isdir(runtime_dir):
+        env["XDG_RUNTIME_DIR"] = runtime_dir
+        env["PULSE_RUNTIME_PATH"] = os.path.join(runtime_dir, "pulse")
+    elif "XDG_RUNTIME_DIR" not in env:
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    return env
+
+
+def _run_as_audio_user(cmd, input_bytes=None, timeout=3):
+    user, uid = _resolve_desktop_user()
+    env = _get_user_audio_env(uid)
+    if os.getuid() == 0 and user and shutil.which("runuser"):
+        full_cmd = ["runuser", "-u", user, "--"] + cmd
+        return subprocess.run(
+            full_cmd,
+            input=input_bytes,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+    return subprocess.run(
+        cmd,
+        input=input_bytes,
+        capture_output=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def _vds_request(payload_dict, timeout=2.0):
+    """Send a JSON-lines command directly to /run/vdsd.sock and return parsed JSON lines."""
+    if not os.path.exists(VDS_SOCK):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(VDS_SOCK)
+        s.sendall((json.dumps(payload_dict) + "\n").encode("utf-8"))
+        chunks = []
+        while True:
+            try:
+                data = s.recv(8192)
+                if not data:
+                    break
+                chunks.append(data)
+                if data.endswith(b"\n"):
+                    # Most vdsd commands return quickly; wait briefly for multi-line lists
+                    s.settimeout(0.08)
+            except socket.timeout:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="replace")
+        out = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                pass
+        return out
+    except Exception as e:
+        decky.logger.warning(f"VDS Control: socket error ({payload_dict.get('command')}): {e}")
+        return None
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _read_sysfs_batteries():
+    found = {}
+    for d in sorted(glob.glob("/sys/class/power_supply/ps-controller-battery-*")):
+        mac = os.path.basename(d).replace("ps-controller-battery-", "").lower()
+        cap_raw = _read_text(os.path.join(d, "capacity"))
+        status = _read_text(os.path.join(d, "status"))
+        if not cap_raw.isdigit():
+            continue
+        found[mac] = {
+            "battery": int(cap_raw),
+            "charging": status.lower() == "charging",
+            "status": status,
+        }
+    return found
+
+
+def _get_dualsense_sink_info():
+    try:
+        proc = _run_as_audio_user(["/usr/bin/pactl", "list", "sinks"], timeout=2)
+        if proc.returncode != 0:
+            return None
+        out = proc.stdout.decode("utf-8", errors="replace")
+        blocks = out.split("Sink #")
+        for blk in blocks[1:]:
+            if "DualSense" not in blk:
+                continue
+            m_name = re.search(r"Name:\s*(\S+)", blk)
+            if not m_name:
+                continue
+            sink_name = m_name.group(1)
+            m_serial = re.search(r'object\.serial\s*=\s*"(\d+)"', blk)
+            sink_serial = m_serial.group(1) if m_serial else ""
+            m_fl = re.search(r"front-left:\s*\d+\s*/\s*(\d+)%", blk)
+            m_rl = re.search(r"rear-left:\s*\d+\s*/\s*(\d+)%", blk)
+            speaker_vol = int(m_fl.group(1)) if m_fl else 100
+            haptics_vol = int(m_rl.group(1)) if m_rl else 90
+            # Check default sink & mic source status
+            def_proc = _run_as_audio_user(["/usr/bin/pactl", "get-default-sink"], timeout=2)
+            default_sink = def_proc.stdout.decode("utf-8", errors="replace").strip() if def_proc.returncode == 0 else ""
+            mic_source = ""
+            mic_muted = False
+            src_proc = _run_as_audio_user(["/usr/bin/pactl", "list", "sources"], timeout=2)
+            if src_proc.returncode == 0:
+                for sblk in src_proc.stdout.decode("utf-8", errors="replace").split("Source #")[1:]:
+                    if "DualSense" in sblk and ".monitor" not in sblk:
+                        ms = re.search(r"Name:\s*(\S+)", sblk)
+                        mm = re.search(r"Mute:\s*(yes|no)", sblk)
+                        if ms:
+                            mic_source = ms.group(1)
+                            mic_muted = (mm.group(1) == "yes") if mm else False
+                            break
+            return {
+                "sink": sink_name,
+                "serial": sink_serial,
+                "speaker_vol": speaker_vol,
+                "haptics_vol": haptics_vol,
+                "headphone_default": (default_sink == sink_name),
+                "mic_source": mic_source,
+                "mic_enabled": (not mic_muted),
+            }
+    except Exception as e:
+        decky.logger.warning(f"VDS Control: pactl read error: {e}")
+    return None
+
+
+def _generate_chime_pcm_4ch():
+    """Generate a pleasant PS5-style bell chime (135ms, 48kHz, s16le, 4ch: front L/R only, rear haptics = 0)."""
+    rate = 48000
+    dur = 0.135
+    n = int(rate * dur)
+    buf = bytearray(n * 8)  # 4 channels * 2 bytes
+    pack_into = struct.pack_into
+    for i in range(n):
+        t = i / rate
+        # Fast attack (4ms), smooth exponential decay
+        env = min(1.0, t / 0.004) * math.exp(-t * 24.0)
+        # Soft harmonic bell: A5 (880Hz) + E6 (1318.5Hz)
+        sample = env * (0.65 * math.sin(2.0 * math.pi * 880.0 * t) + 0.35 * math.sin(2.0 * math.pi * 1318.5 * t))
+        val = max(-32767, min(32767, int(sample * 15000)))
+        pack_into("<hhhh", buf, i * 8, val, val, 0, 0)
+    return bytes(buf)
+
+
+_CHIME_PCM_CACHE = None
+
+
+def _enable_dualsense_internal_speaker():
+    """Send USB HID output report 0x02 to route audio to DualSense internal speaker."""
+    dev = _find_dualsense_usb_hidraw()
+    if not dev:
+        return
+    try:
+        fd = os.open(dev, os.O_WRONLY)
+        try:
+            rep = bytearray(48)
+            rep[0] = 0x02
+            # valid_flag1 (byte 2): 0x01=mic_mute_led? No: byte 1 is valid_flag0, byte 2 is valid_flag1
+            # In DualSense USB report 0x02:
+            # byte 2 (valid_flag1): bit 5 (0x20) = allow speaker volume, bit 6 (0x40) = allow audio control (output path)
+            rep[2] = 0x20 | 0x40
+            rep[6] = 0x64  # speaker volume (0..0x64)
+            rep[8] = 0x20  # audio_flags: 0x20 = internal speaker ON, headphones OFF
+            os.write(fd, bytes(rep))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _play_speaker_chime_sync(sink_name=None, sink_serial=""):
+    global _CHIME_PCM_CACHE
+    serial = sink_serial or ""
+    if not sink_name or not serial:
+        info = _get_dualsense_sink_info()
+        if not info:
+            return False
+        sink_name = info["sink"]
+        serial = info.get("serial", "")
+    if not serial:
+        return False
+    if _CHIME_PCM_CACHE is None:
+        _CHIME_PCM_CACHE = _generate_chime_pcm_4ch()
+    wav_path = CHIME_WAV_FILE
+    try:
+        if not os.path.exists(wav_path):
+            os.makedirs(SETTINGS_DIR, exist_ok=True)
+            tmp_wav = wav_path + ".tmp"
+            with wave.open(tmp_wav, "wb") as wf:
+                wf.setnchannels(4)
+                wf.setsampwidth(2)
+                wf.setframerate(48000)
+                wf.writeframes(_CHIME_PCM_CACHE)
+            os.chmod(tmp_wav, 0o644)
+            os.replace(tmp_wav, wav_path)
+        _enable_dualsense_internal_speaker()
+        proc = _run_as_audio_user(
+            [
+                "/usr/bin/pw-play",
+                "--target", serial,
+                "-P", "node.dont-reconnect=true",
+                wav_path,
+            ],
+            timeout=2,
+        )
+        return proc.returncode == 0
+    except Exception as e:
+        decky.logger.warning(f"VDS Control: chime error: {e}")
+        return False
+
+
+def _find_dualsense_led_paths():
+    """Find DualSense RGB indicator sysfs LED directories (prefer vhci_hcd USB virtual)."""
+    usb_leds = []
+    bt_leds = []
+    for d in sorted(glob.glob("/sys/class/leds/*:rgb:indicator")):
+        real = os.path.realpath(d)
+        if "054C:0CE6" not in real.upper() and "054C:0DF2" not in real.upper():
+            continue
+        if "vhci_hcd" in real or "/usb" in real:
+            usb_leds.append(d)
+        else:
+            bt_leds.append(d)
+    return usb_leds if usb_leds else bt_leds
+
+
+def _set_led_rgb(led_dir, r, g, b, brightness=255):
+    try:
+        with open(os.path.join(led_dir, "multi_intensity"), "w", encoding="utf-8") as f:
+            f.write(f"{int(r)} {int(g)} {int(b)}")
+        with open(os.path.join(led_dir, "brightness"), "w", encoding="utf-8") as f:
+            f.write(str(int(brightness)))
+    except OSError:
+        pass
+
+
+LIGHTBAR_PRESETS = {
+    "cyan": ("0 210 185", 100),
+    "ps5_blue": ("0 60 255", 100),
+    "white": ("200 220 255", 100),
+    "green": ("0 220 80", 100),
+    "purple": ("150 30 255", 100),
+    "red": ("255 20 20", 100),
+    "off": ("0 0 0", 0),
+}
+
+
+def _detect_dualsense_hw_info():
+    """Read DualSense hardware revision (BDM-010..050) and model from HID feature report 0x20 (cached by hidraw topology)."""
+    hidraws = sorted(glob.glob("/sys/class/hidraw/hidraw*"))
+    topo_key = tuple(
+        (os.path.basename(p), _read_text(os.path.join(p, "device", "uevent")))
+        for p in hidraws
+    )
+    if _HW_INFO_CACHE["key"] == topo_key:
+        return _HW_INFO_CACHE["data"]
+
+    rev_map = {
+        0x03: "BDM-010",
+        0x04: "BDM-020",
+        0x05: "BDM-030",
+        0x06: "BDM-040",
+        0x11: "BDM-050",
+    }
+    info = {}
+    HIDIOCGFEATURE_64 = (3 << 30) | (64 << 16) | (ord("H") << 8) | 0x07
+    for name, uevent in topo_key:
+        upper = uevent.upper()
+        if "054C" not in upper:
+            continue
+        is_edge = "0DF2" in upper
+        is_ds = "0CE6" in upper
+        if not (is_ds or is_edge):
+            continue
+        uniq = ""
+        for line in uevent.splitlines():
+            if line.startswith("HID_UNIQ="):
+                uniq = line.split("=", 1)[1].strip().lower()
+                break
+        model = "DualSense Edge" if is_edge else "DualSense"
+        hw_rev = ""
+        dev = "/dev/" + name
+        try:
+            fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                buf = bytearray(64)
+                buf[0] = 0x20
+                fcntl.ioctl(fd, HIDIOCGFEATURE_64, buf)
+                hw_ver = struct.unpack_from("<I", buf, 24)[0]
+                rev_byte = (hw_ver >> 8) & 0xFF
+                hw_rev = rev_map.get(rev_byte, "")
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        entry = {"model": model, "hw_rev": hw_rev}
+        if uniq:
+            info[uniq] = entry
+            parts = uniq.split(":")
+            if len(parts) == 6:
+                try:
+                    alt_first = f"{(int(parts[0], 16) ^ 2):02x}"
+                    info[":".join([alt_first] + parts[1:])] = entry
+                except ValueError:
+                    pass
+        if "_default" not in info:
+            info["_default"] = entry
+    _HW_INFO_CACHE["key"] = topo_key
+    _HW_INFO_CACHE["data"] = info
+    return info
+
+
+def _sanitize_rgb_str(rgb_str):
+    parts = str(rgb_str or "0 210 185").strip().split()
+    if len(parts) != 3:
+        return "0 210 185"
+    vals = []
+    for p in parts:
+        try:
+            vals.append(str(max(0, min(255, int(round(float(p)))))))
+        except ValueError:
+            return "0 210 185"
+    return " ".join(vals)
+
+
+def _apply_lightbar_raw_sync(rgb_str="0 210 185", brightness_pct=100):
+    pct = max(0, min(100, int(round(brightness_pct))))
+    br = str(int(round(pct * 255 / 100)))
+    rgb = _sanitize_rgb_str(rgb_str) if pct > 0 else "0 0 0"
+    leds = _find_dualsense_led_paths()
+    for d in leds:
+        try:
+            with open(os.path.join(d, "multi_intensity"), "w", encoding="utf-8") as f:
+                f.write(rgb)
+            with open(os.path.join(d, "brightness"), "w", encoding="utf-8") as f:
+                f.write(br)
+        except OSError:
+            pass
+    return {"ok": True, "rgb": rgb, "brightness": pct}
+
+
+def _apply_lightbar_preset_sync(preset_name="cyan", brightness_pct=None):
+    saved = _get_saved_lightbar_state()
+    if preset_name == "off":
+        return _apply_lightbar_raw_sync("0 0 0", 0)
+    if preset_name == "steam_custom":
+        rgb = saved["rgb"]
+    else:
+        rgb, _ = LIGHTBAR_PRESETS.get(preset_name, LIGHTBAR_PRESETS["cyan"])
+    pct = saved["brightness"] if brightness_pct is None else brightness_pct
+    return _apply_lightbar_raw_sync(rgb, pct)
+
+
+def _get_saved_lightbar_state():
+    try:
+        if os.path.exists(SETTINGS_FILE):
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return {
+                "preset": str(data.get("lightbar_color", "cyan")),
+                "brightness": max(0, min(100, int(data.get("lightbar_brightness", 100)))),
+                "rgb": str(data.get("lightbar_rgb", "0 210 185")),
+            }
+    except Exception:
+        pass
+    return {"preset": "cyan", "brightness": 100, "rgb": "0 210 185"}
+
+
+def _restore_leds(saved):
+    st = _get_saved_lightbar_state()
+    if st["preset"] == "off":
+        _apply_lightbar_raw_sync("0 0 0", 0)
+    elif st["preset"] == "steam_custom":
+        _apply_lightbar_raw_sync(st["rgb"], st["brightness"])
+    else:
+        rgb, _ = LIGHTBAR_PRESETS.get(st["preset"], LIGHTBAR_PRESETS["cyan"])
+        _apply_lightbar_raw_sync(rgb, st["brightness"])
+
+def _test_lightbar_sync():
+    """Smooth breathing glow through PS5 colors (30 FPS fade-in / fade-out)."""
+    if not _LED_ANIM_LOCK.acquire(blocking=False):
+        return {"ok": True, "busy": True}
+    try:
+        leds = _find_dualsense_led_paths()
+        if not leds:
+            return {"ok": False, "error": "Lightbar LED not found"}
+        saved = [(d, _read_text(os.path.join(d, "multi_intensity")), _read_text(os.path.join(d, "brightness"))) for d in leds]
+        try:
+            colors = [(0, 120, 255), (0, 230, 100), (255, 190, 0), (255, 30, 30)]
+            steps = 20
+            for r, g, b in colors:
+                for i in range(steps + 1):
+                    phase = (1.0 - math.cos(2.0 * math.pi * (i / steps))) / 2.0
+                    br = int(round(phase * 255))
+                    for d in leds:
+                        _set_led_rgb(d, r, g, b, br)
+                    time.sleep(0.032)
+        finally:
+            _restore_leds(saved)
+        return {"ok": True}
+    finally:
+        _LED_ANIM_LOCK.release()
+
+
+def _flash_low_battery_led_sync():
+    """Smooth red breathing glow (3 slow fade-in / fade-out pulses) for low battery alert."""
+    if not _LED_ANIM_LOCK.acquire(blocking=False):
+        return {"ok": True, "busy": True}
+    try:
+        leds = _find_dualsense_led_paths()
+        if not leds:
+            return {"ok": False}
+        saved = [(d, _read_text(os.path.join(d, "multi_intensity")), _read_text(os.path.join(d, "brightness"))) for d in leds]
+        try:
+            steps = 28
+            for _ in range(3):
+                for i in range(steps + 1):
+                    phase = (1.0 - math.cos(2.0 * math.pi * (i / steps))) / 2.0
+                    br = int(round(phase * 255))
+                    for d in leds:
+                        _set_led_rgb(d, 255, 10, 10, br)
+                    time.sleep(0.035)
+        finally:
+            _restore_leds(saved)
+        return {"ok": True}
+    finally:
+        _LED_ANIM_LOCK.release()
+
+
+def _set_mic_enabled_sync(enabled):
+    info = _get_dualsense_sink_info()
+    if not info or not info.get("mic_source"):
+        return {"ok": False, "error": "Microfone do DualSense nao encontrado"}
+    mute_val = "0" if enabled else "1"
+    r = _run_as_audio_user(["/usr/bin/pactl", "set-source-mute", info["mic_source"], mute_val], timeout=2)
+    return {"ok": r.returncode == 0, "mic_enabled": bool(enabled)}
+
+
+def _set_headphone_default_sync(enabled):
+    info = _get_dualsense_sink_info()
+    if not info:
+        return {"ok": False, "error": "DualSense sink nao encontrado"}
+    if enabled:
+        r = _run_as_audio_user(["/usr/bin/pactl", "set-default-sink", info["sink"]], timeout=2)
+        return {"ok": r.returncode == 0, "headphone_default": True}
+    # Switch back to non-DualSense (prefer HDMI/ALSA over auto_null)
+    proc = _run_as_audio_user(["/usr/bin/pactl", "list", "short", "sinks"], timeout=2)
+    if proc.returncode == 0:
+        fallback = None
+        for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2 or "DualSense" in parts[1]:
+                continue
+            name = parts[1]
+            if "auto_null" not in name and ("hdmi" in name.lower() or "alsa_output" in name.lower()):
+                r = _run_as_audio_user(["/usr/bin/pactl", "set-default-sink", name], timeout=2)
+                return {"ok": r.returncode == 0, "headphone_default": False}
+            if fallback is None and "auto_null" not in name:
+                fallback = name
+        if fallback:
+            r = _run_as_audio_user(["/usr/bin/pactl", "set-default-sink", fallback], timeout=2)
+            return {"ok": r.returncode == 0, "headphone_default": False}
+    return {"ok": False, "error": "Saida HDMI nao encontrada"}
+
+
+def _find_dualsense_usb_hidraw():
+    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        uev = _read_text(os.path.join(h, "device", "uevent")).upper()
+        if "0003:0000054C:00000CE6" in uev or "0003:0000054C:00000DF2" in uev:
+            return "/dev/" + os.path.basename(h)
+    return None
+
+
+def _test_adaptive_triggers_sync():
+    if not _TRIGGER_TEST_LOCK.acquire(blocking=False):
+        return {"ok": True, "busy": True}
+    try:
+        dev = _find_dualsense_usb_hidraw()
+        if not dev:
+            return {"ok": False, "error": "DualSense USB hidraw nao encontrado"}
+        try:
+            fd = os.open(dev, os.O_WRONLY)
+            try:
+                # USB Output Report 0x02 (48 bytes): Weapon/click resistance on R2 & L2
+                rep = bytearray(48)
+                rep[0] = 0x02
+                rep[1] = 0x0C  # valid_flag0: R2 (0x04) + L2 (0x08)
+                # R2 trigger effect (offset 11): Weapon mode (0x02), start=0x22, end=0x66, force=0xFF
+                rep[11] = 0x02
+                rep[12] = 0x22
+                rep[13] = 0x66
+                rep[14] = 0xFF
+                # L2 trigger effect (offset 22): Weapon mode (0x02)
+                rep[22] = 0x02
+                rep[23] = 0x22
+                rep[24] = 0x66
+                rep[25] = 0xFF
+                os.write(fd, bytes(rep))
+                time.sleep(3.5)
+                # Reset triggers to Off (0x05)
+                off_rep = bytearray(48)
+                off_rep[0] = 0x02
+                off_rep[1] = 0x0C
+                off_rep[11] = 0x05
+                off_rep[22] = 0x05
+                os.write(fd, bytes(off_rep))
+            finally:
+                os.close(fd)
+            return {"ok": True}
+        except Exception as e:
+            decky.logger.warning(f"VDS Control: trigger test error: {e}")
+            return {"ok": False, "error": str(e)}
+    finally:
+        _TRIGGER_TEST_LOCK.release()
+
+
+def _set_dualsense_volumes_sync(speaker_vol, haptics_vol, play_chime=False):
+    info = _get_dualsense_sink_info()
+    if not info:
+        return {"ok": False, "error": "DualSense audio sink not found"}
+    sp = max(0, min(150, int(speaker_vol)))
+    hp = max(0, min(100, int(haptics_vol)))
+    try:
+        _run_as_audio_user(["/usr/bin/pactl", "set-sink-mute", info["sink"], "0"], timeout=2)
+        res = _run_as_audio_user(
+            [
+                "/usr/bin/pactl",
+                "set-sink-volume",
+                info["sink"],
+                f"{sp}%",
+                f"{sp}%",
+                f"{hp}%",
+                f"{hp}%",
+            ],
+            timeout=2,
+        )
+        if res.returncode == 0 and play_chime and sp > 0:
+            _play_speaker_chime_sync(info["sink"], info.get("serial", ""))
+        return {"ok": res.returncode == 0, "speaker_vol": sp, "haptics_vol": hp}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _get_latest_sony_fw_sync():
+    global _FW_LAST_FAIL_TS
+    now = time.time()
+    try:
+        if os.path.exists(FW_CACHE_FILE):
+            with open(FW_CACHE_FILE, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+            if now - cache.get("ts", 0) < 86400 and cache.get("latest_fw"):
+                return cache["latest_fw"]
+    except Exception:
+        pass
+
+    # Back off for 1 hour if offline / Sony endpoint unreachable
+    if _FW_LAST_FAIL_TS and (now - _FW_LAST_FAIL_TS) < 3600:
+        return ""
+
+    latest = ""
+    try:
+        req = urllib.request.Request(
+            "https://fwupdater.dl.playstation.net/fwupdater/info/ds/fwinfo.xml",
+            headers={"User-Agent": "VDS-Control-Decky/1.4.0"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            xml_txt = resp.read().decode("utf-8", errors="replace")
+        m = re.search(r'version="[^"]*?(\d{4})"', xml_txt)
+        if m:
+            latest = m.group(1)
+            os.makedirs(SETTINGS_DIR, exist_ok=True)
+            tmp_fw = FW_CACHE_FILE + ".tmp"
+            with open(tmp_fw, "w", encoding="utf-8") as f:
+                json.dump({"ts": now, "latest_fw": latest}, f)
+            os.replace(tmp_fw, FW_CACHE_FILE)
+    except Exception:
+        _FW_LAST_FAIL_TS = now
+    return latest
+
+
+def _query_state_sync():
+    vds_installed = bool(shutil.which("vdsd") or os.path.exists("/usr/bin/vdsd"))
+    vds_running = os.path.exists(VDS_SOCK)
+
+    controllers = []
+    unregistered = []
+    seen_macs = set()
+    sysfs = _read_sysfs_batteries()
+    audio = _get_dualsense_sink_info()
+    latest_fw = _get_latest_sony_fw_sync()
+    hw_info = _detect_dualsense_hw_info()
+
+    if vds_running:
+        items = _vds_request({"command": "list"}) or []
+        for item in items:
+            if not item.get("connected"):
+                continue
+            mac = str(item.get("address", "")).lower()
+            bat_raw = str(item.get("battery", "")).strip()
+            charging = bool(item.get("charging", False))
+            bat = int(bat_raw) if bat_raw.isdigit() else None
+            if bat is None and mac in sysfs:
+                bat = sysfs[mac]["battery"]
+                charging = sysfs[mac]["charging"]
+            fw = str(item.get("firmware", "")).strip()
+            fw_update = False
+            if fw.isdigit() and latest_fw.isdigit():
+                fw_update = int(latest_fw) > int(fw)
+            hw = hw_info.get(mac) or hw_info.get("_default") or {}
+            controllers.append({
+                "address": mac,
+                "name": hw.get("model") or "DualSense",
+                "hw_rev": hw.get("hw_rev", ""),
+                "path": item.get("path", ""),
+                "battery": bat,
+                "charging": charging,
+                "firmware": fw,
+                "latest_firmware": latest_fw,
+                "firmware_update": fw_update,
+                "mic_muted": bool(item.get("mic_muted", False)),
+                "headset": bool(item.get("headset", False)),
+                "haptics_strength": int(item["haptics_strength"]) if str(item.get("haptics_strength", "")).isdigit() else 80,
+                "rumble_strength": int(item["rumble_strength"]) if str(item.get("rumble_strength", "")).isdigit() else 100,
+                "audio_buffer": int(item["audio_buffer"]) if str(item.get("audio_buffer", "")).isdigit() else 64,
+                "pad_click": str(item.get("pad_click", "strong") or "strong"),
+                "source": "vds",
+            })
+            seen_macs.add(mac)
+            parts = mac.split(":")
+            if len(parts) == 6:
+                try:
+                    alt_first = f"{(int(parts[0], 16) ^ 2):02x}"
+                    seen_macs.add(":".join([alt_first] + parts[1:]))
+                except ValueError:
+                    pass
+
+        targets = _vds_request({"command": "list-targets"}) or []
+        for t in targets:
+            if not t.get("registered") and t.get("online") and "dualsense" in str(t.get("name", "")).lower():
+                unregistered.append({
+                    "address": str(t.get("address", "")).lower(),
+                    "name": str(t.get("name", "DualSense")),
+                })
+
+    for mac, info in sysfs.items():
+        if mac in seen_macs:
+            continue
+        hw = hw_info.get(mac) or hw_info.get("_default") or {}
+        controllers.append({
+            "address": mac,
+            "name": hw.get("model") or "DualSense",
+            "hw_rev": hw.get("hw_rev", ""),
+            "path": "",
+            "battery": info["battery"],
+            "charging": info["charging"],
+            "firmware": "",
+            "latest_firmware": latest_fw,
+            "firmware_update": False,
+            "mic_muted": False,
+            "headset": False,
+            "haptics_strength": 80,
+            "rumble_strength": 100,
+            "audio_buffer": 64,
+            "pad_click": "strong",
+            "source": "sysfs",
+        })
+        seen_macs.add(mac)
+
+    return {
+        "vds_installed": vds_installed,
+        "vds_running": vds_running,
+        "controllers": controllers,
+        "unregistered": unregistered,
+        "audio": audio,
+    }
+
+
+def _update_vds_controller_sync(address, haptics_strength, rumble_strength, audio_buffer, pad_click):
+    if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", str(address).lower()):
+        return {"ok": False, "error": "Invalid MAC"}
+    payload = {
+        "command": "attach",
+        "address": address.lower(),
+        "ports": [],
+        "profile": "",
+        "haptics_strength": str(max(0, min(100, int(haptics_strength)))),
+        "rumble_strength": str(max(0, min(100, int(rumble_strength)))),
+        "audio_buffer": str(max(16, min(256, int(audio_buffer)))),
+        "pad_click": str(pad_click or "strong"),
+    }
+    resp = _vds_request(payload)
+    if resp and len(resp) > 0 and resp[0].get("OK"):
+        return {"ok": True}
+    return {"ok": False, "error": (resp[0].get("error") if resp else "vdsd unreachable")}
+
+
+def _buzz_sync(address):
+    if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", str(address).lower()):
+        return {"ok": False, "error": "Invalid MAC"}
+    resp = _vds_request({"command": "buzz", "address": address.lower()})
+    if resp and len(resp) > 0 and resp[0].get("OK"):
+        return {"ok": True}
+    return {"ok": False, "error": (resp[0].get("error") if resp else "vdsd unreachable")}
+
+
+def _attach_sync(address):
+    if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", str(address).lower()):
+        return {"ok": False, "error": "Invalid MAC"}
+    resp = _vds_request({"command": "attach", "address": address.lower(), "ports": [], "profile": ""})
+    if resp and len(resp) > 0 and resp[0].get("OK"):
+        return {"ok": True}
+    return {"ok": False, "error": (resp[0].get("error") if resp else "vdsd unreachable")}
+
+
+def _detach_sync(address):
+    if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", str(address).lower()):
+        return {"ok": False, "error": "Invalid MAC"}
+    resp = _vds_request({"command": "detach", "address": address.lower()})
+    if resp and len(resp) > 0 and resp[0].get("OK"):
+        return {"ok": True}
+    return {"ok": False, "error": (resp[0].get("error") if resp else "vdsd unreachable")}
+
+
+def _install_or_start_vds_sync():
+    """Installs vds-mango (on Arch/CachyOS) if missing, and enables/starts vdsd.service."""
+    if not (shutil.which("vdsd") or os.path.exists("/usr/bin/vdsd")):
+        user, _ = _resolve_desktop_user()
+        installed = False
+        # Try pacman first (if in custom repo), then paru/yay as normal user
+        if shutil.which("pacman"):
+            r = subprocess.run(["pacman", "-S", "--noconfirm", "--needed", "vds-mango"], capture_output=True, text=True, timeout=180)
+            if r.returncode == 0:
+                installed = True
+        if not installed and user and user != "root":
+            for helper in ("paru", "yay"):
+                if shutil.which(helper):
+                    r = subprocess.run(
+                        ["runuser", "-u", user, "--", helper, "-S", "--noconfirm", "vds-mango"],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                    if r.returncode == 0:
+                        installed = True
+                        break
+        if not installed:
+            return {"ok": False, "error": "Nao foi possivel instalar vds-mango automaticamente. Instale via AUR (paru -S vds-mango)."}
+
+    r = subprocess.run(["systemctl", "enable", "--now", "vdsd.service"], capture_output=True, text=True, timeout=15)
+    if r.returncode == 0:
+        return {"ok": True}
+    return {"ok": False, "error": (r.stderr or r.stdout or "Falha ao iniciar vdsd.service").strip()}
+
+
+class Plugin:
+    async def _main(self):
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        decky.logger.info("VDS Control v1.4.0 initialized")
+
+    async def _unload(self):
+        decky.logger.info("VDS Control v1.4.0 unloaded")
+
+    async def get_state(self):
+        return await asyncio.to_thread(_query_state_sync)
+
+    async def set_audio_volumes(self, speaker_vol, haptics_vol, play_chime=False):
+        return await asyncio.to_thread(_set_dualsense_volumes_sync, speaker_vol, haptics_vol, play_chime)
+
+    async def play_speaker_chime(self):
+        return await asyncio.to_thread(_play_speaker_chime_sync)
+
+    async def update_controller_vds(self, address, haptics_strength, rumble_strength, audio_buffer, pad_click):
+        return await asyncio.to_thread(_update_vds_controller_sync, address, haptics_strength, rumble_strength, audio_buffer, pad_click)
+
+    async def buzz_controller(self, address):
+        return await asyncio.to_thread(_buzz_sync, address)
+
+    async def set_lightbar_color(self, preset, brightness_pct=None):
+        return await asyncio.to_thread(_apply_lightbar_preset_sync, preset, brightness_pct)
+
+    async def set_lightbar_raw(self, rgb_str, brightness_pct):
+        return await asyncio.to_thread(_apply_lightbar_raw_sync, rgb_str, brightness_pct)
+
+    async def test_lightbar(self):
+        return await asyncio.to_thread(_test_lightbar_sync)
+
+    async def flash_low_battery_led(self):
+        return await asyncio.to_thread(_flash_low_battery_led_sync)
+
+    async def test_adaptive_triggers(self):
+        return await asyncio.to_thread(_test_adaptive_triggers_sync)
+
+    async def set_mic_enabled(self, enabled):
+        return await asyncio.to_thread(_set_mic_enabled_sync, enabled)
+
+    async def set_headphone_default(self, enabled):
+        return await asyncio.to_thread(_set_headphone_default_sync, enabled)
+
+    async def attach_controller(self, address):
+        return await asyncio.to_thread(_attach_sync, address)
+
+    async def detach_controller(self, address):
+        return await asyncio.to_thread(_detach_sync, address)
+
+    async def install_or_start_vds(self):
+        return await asyncio.to_thread(_install_or_start_vds_sync)
+
+    async def get_settings(self):
+        try:
+            if os.path.exists(SETTINGS_FILE):
+                with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                merged = dict(DEFAULT_SETTINGS)
+                for k, default_val in DEFAULT_SETTINGS.items():
+                    if k in data:
+                        merged[k] = data[k]
+                return merged
+        except Exception as e:
+            decky.logger.warning(f"VDS Control: failed reading settings: {e}")
+        return dict(DEFAULT_SETTINGS)
+
+    async def set_settings(self, settings):
+        def _save_sync():
+            with _SETTINGS_LOCK:
+                os.makedirs(SETTINGS_DIR, exist_ok=True)
+                merged = dict(DEFAULT_SETTINGS)
+                if os.path.exists(SETTINGS_FILE):
+                    try:
+                        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                            existing = json.load(f)
+                        for k in DEFAULT_SETTINGS:
+                            if k in existing:
+                                merged[k] = existing[k]
+                    except Exception:
+                        pass
+                if isinstance(settings, dict):
+                    for k, default_val in DEFAULT_SETTINGS.items():
+                        if k in settings:
+                            if isinstance(default_val, bool):
+                                merged[k] = bool(settings[k])
+                            elif isinstance(default_val, int):
+                                merged[k] = int(settings[k])
+                            else:
+                                merged[k] = str(settings[k])
+                    merged["yellow_threshold"] = max(20, min(90, merged["yellow_threshold"]))
+                    merged["red_threshold"] = max(5, min(merged["yellow_threshold"] - 5, merged["red_threshold"]))
+                    merged["lightbar_brightness"] = max(0, min(100, merged["lightbar_brightness"]))
+                    merged["lightbar_rgb"] = _sanitize_rgb_str(merged["lightbar_rgb"])
+                tmp_path = SETTINGS_FILE + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(merged, f, indent=2)
+                os.replace(tmp_path, SETTINGS_FILE)
+                return merged
+
+        try:
+            return await asyncio.to_thread(_save_sync)
+        except Exception as e:
+            decky.logger.error(f"VDS Control: failed saving settings: {e}")
+            return dict(DEFAULT_SETTINGS)
