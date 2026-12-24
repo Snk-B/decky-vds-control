@@ -929,12 +929,12 @@ class Plugin:
     async def _main(self):
         os.makedirs(SETTINGS_DIR, exist_ok=True)
         self._headset_task = asyncio.create_task(self._headset_watch_loop())
-        decky.logger.info("VDS Control v1.4.1 initialized")
+        decky.logger.info("VDS Control v1.4.2 initialized")
 
     async def _unload(self):
         if self._headset_task and not self._headset_task.done():
             self._headset_task.cancel()
-        decky.logger.info("VDS Control v1.4.1 unloaded")
+        decky.logger.info("VDS Control v1.4.2 unloaded")
 
     async def get_state(self):
         return await asyncio.to_thread(_query_state_sync)

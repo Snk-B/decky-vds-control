@@ -1024,29 +1024,34 @@ function Content() {
           DFL.PanelSectionRow,
           null,
           h(DFL.ToggleField, {
-            label: "Saida de fone do controle (P2)",
-            description: audio.headphone_default
-              ? "Audio principal indo pro fone P2 do controle"
-              : "Audio principal na TV / HDMI",
-            checked: !!audio.headphone_default,
-            onChange: async (v) => {
-              store.audio = { ...store.audio, headphone_default: v };
-              store.emit();
-              await setHeadphoneDefaultApi(v);
-            },
-          })
-        ),
-        h(
-          DFL.PanelSectionRow,
-          null,
-          h(DFL.ToggleField, {
             label: "Troca automatica ao plugar fone (P2)",
             description:
-              "Muda o audio para o fone ao conectar no controle e volta para a TV ao remover (funciona ate fora da Steam)",
+              settings.auto_switch_headphone !== false
+                ? audio.headphone_default
+                  ? "Ativo — audio no fone P2 (funciona ate fora da Steam)"
+                  : "Ativo — audio na TV / HDMI (funciona ate fora da Steam)"
+                : "Desligado — controle manual abaixo",
             checked: settings.auto_switch_headphone !== false,
             onChange: (v) => updateSetting("auto_switch_headphone", v),
           })
-        )
+        ),
+        settings.auto_switch_headphone === false &&
+          h(
+            DFL.PanelSectionRow,
+            null,
+            h(DFL.ToggleField, {
+              label: "Saida de fone do controle (P2)",
+              description: audio.headphone_default
+                ? "Audio principal indo pro fone P2 do controle"
+                : "Audio principal na TV / HDMI",
+              checked: !!audio.headphone_default,
+              onChange: async (v) => {
+                store.audio = { ...store.audio, headphone_default: v };
+                store.emit();
+                await setHeadphoneDefaultApi(v);
+              },
+            })
+          )
       ),
 
     // Section 3: Native vDS Mango Controller Tuning
