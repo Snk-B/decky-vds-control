@@ -16,7 +16,7 @@ A **Decky Loader** plugin for Steam Game Mode (CachyOS / SteamOS / AMD BC-250) t
   - Firmware version display + hardware revision detection (`BDM-010`–`BDM-050` / DualSense Edge) + optional Sony latest firmware check.
 - **Live Audio, Microphone, Triggers & Lightbar Controls:**
   - **Controller speaker volume** (`0–150%`) with a gentle PS5-style chime played exclusively through the DualSense PipeWire sink (`pw-play --target <serial>`).
-  - **HD-Haptics audio gain** (`0–100%`), **Microphone mute/unmute**, and **Headphone jack (P2) default output toggle**.
+  - **HD-Haptics audio gain** (`0–100%`), **Microphone mute/unmute**, **Headphone jack (P2) default output toggle**, and optional **Auto-switch on P2 headset plug/unplug** (runs in background via `/run/vdsd.sock`, working even when Steam is closed).
   - **Bidirectional Steam Lightbar Sync:** lightbar brightness (`0–100%`) and color presets (*Steam Cyan*, *PS5 Blue*, *Ice White*, *Green*, *Purple*, *Red*, *Custom Steam*, *Off*) stay automatically synchronized between VDS Control and Steam's controller settings.
   - Built-in hardware tests: **Test Vibration (`buzz`)**, **Test Adaptive Triggers (L2/R2)**, and **Test Lightbar (breathing glow)**.
 

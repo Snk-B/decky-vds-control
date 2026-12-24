@@ -41,6 +41,7 @@ DEFAULT_SETTINGS = {
     "lightbar_color": "cyan",          # "cyan" | "ps5_blue" | "white" | "green" | "purple" | "red" | "off" | "steam_custom"
     "lightbar_brightness": 100,        # 0..100 (%) synced with Steam
     "lightbar_rgb": "0 210 185",       # "R G B" synced with Steam / preset
+    "auto_switch_headphone": True,     # Auto-route audio to DualSense P2 when headset plugged in
 }
 
 
@@ -538,12 +539,29 @@ def _set_mic_enabled_sync(enabled):
     return {"ok": r.returncode == 0, "mic_enabled": bool(enabled)}
 
 
+def _move_streams_to_sink(target_sink, to_dualsense=False):
+    """Move active PipeWire sink-inputs to target_sink (keeping 4ch DualSense HD-Haptics streams on controller)."""
+    proc = _run_as_audio_user(["/usr/bin/pactl", "list", "short", "sink-inputs"], timeout=2)
+    if proc.returncode != 0:
+        return
+    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        # Never move 4ch DualSense HD-Haptics/speaker stream to TV/HDMI
+        if not to_dualsense and "4ch" in line:
+            continue
+        _run_as_audio_user(["/usr/bin/pactl", "move-sink-input", parts[0], target_sink], timeout=2)
+
+
 def _set_headphone_default_sync(enabled):
     info = _get_dualsense_sink_info()
-    if not info:
-        return {"ok": False, "error": "DualSense sink nao encontrado"}
     if enabled:
+        if not info:
+            return {"ok": False, "error": "DualSense sink nao encontrado"}
         r = _run_as_audio_user(["/usr/bin/pactl", "set-default-sink", info["sink"]], timeout=2)
+        if r.returncode == 0:
+            _move_streams_to_sink(info["sink"], to_dualsense=True)
         return {"ok": r.returncode == 0, "headphone_default": True}
     # Switch back to non-DualSense (prefer HDMI/ALSA over auto_null)
     proc = _run_as_audio_user(["/usr/bin/pactl", "list", "short", "sinks"], timeout=2)
@@ -556,11 +574,15 @@ def _set_headphone_default_sync(enabled):
             name = parts[1]
             if "auto_null" not in name and ("hdmi" in name.lower() or "alsa_output" in name.lower()):
                 r = _run_as_audio_user(["/usr/bin/pactl", "set-default-sink", name], timeout=2)
+                if r.returncode == 0:
+                    _move_streams_to_sink(name, to_dualsense=False)
                 return {"ok": r.returncode == 0, "headphone_default": False}
             if fallback is None and "auto_null" not in name:
                 fallback = name
         if fallback:
             r = _run_as_audio_user(["/usr/bin/pactl", "set-default-sink", fallback], timeout=2)
+            if r.returncode == 0:
+                _move_streams_to_sink(fallback, to_dualsense=False)
             return {"ok": r.returncode == 0, "headphone_default": False}
     return {"ok": False, "error": "Saida HDMI nao encontrada"}
 
@@ -854,13 +876,65 @@ def _install_or_start_vds_sync():
     return {"ok": False, "error": (r.stderr or r.stdout or "Falha ao iniciar vdsd.service").strip()}
 
 
+def _get_auto_switch_enabled():
+    try:
+        if os.path.exists(SETTINGS_FILE):
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                return bool(json.load(f).get("auto_switch_headphone", True))
+    except Exception:
+        pass
+    return True
+
+
+def _check_vds_headset_present_sync():
+    """Lightweight check via /run/vdsd.sock whether any connected DualSense has a P2 headset plugged in."""
+    if not os.path.exists(VDS_SOCK):
+        return None
+    items = _vds_request({"command": "list"}, timeout=1.0)
+    if items is None:
+        return None
+    connected = [it for it in items if it.get("connected")]
+    if not connected:
+        return False
+    return any(bool(it.get("headset", False)) for it in connected)
+
+
 class Plugin:
+    _headset_task = None
+
+    async def _headset_watch_loop(self):
+        """Background watcher: auto-switches PipeWire audio on DualSense P2 plug/unplug even when Steam is closed."""
+        last_headset = None
+        while True:
+            try:
+                await asyncio.sleep(2.5)
+                if not _get_auto_switch_enabled():
+                    last_headset = None
+                    continue
+                present = await asyncio.to_thread(_check_vds_headset_present_sync)
+                if present is None:
+                    continue
+                if last_headset is None:
+                    last_headset = present
+                    continue
+                if present != last_headset:
+                    last_headset = present
+                    decky.logger.info(f"VDS Control: P2 headset {'plugged in' if present else 'unplugged'} -> auto-switching audio")
+                    await asyncio.to_thread(_set_headphone_default_sync, present)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                decky.logger.warning(f"VDS Control: headset watcher error: {e}")
+
     async def _main(self):
         os.makedirs(SETTINGS_DIR, exist_ok=True)
-        decky.logger.info("VDS Control v1.4.0 initialized")
+        self._headset_task = asyncio.create_task(self._headset_watch_loop())
+        decky.logger.info("VDS Control v1.4.1 initialized")
 
     async def _unload(self):
-        decky.logger.info("VDS Control v1.4.0 unloaded")
+        if self._headset_task and not self._headset_task.done():
+            self._headset_task.cancel()
+        decky.logger.info("VDS Control v1.4.1 unloaded")
 
     async def get_state(self):
         return await asyncio.to_thread(_query_state_sync)

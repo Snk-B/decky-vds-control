@@ -57,6 +57,7 @@ const store = {
     lightbar_color: "cyan",
     lightbar_brightness: 100,
     lightbar_rgb: "0 210 185",
+    auto_switch_headphone: true,
   },
   steamLedSynced: false,
   listeners: new Set(),
@@ -1033,6 +1034,17 @@ function Content() {
               store.emit();
               await setHeadphoneDefaultApi(v);
             },
+          })
+        ),
+        h(
+          DFL.PanelSectionRow,
+          null,
+          h(DFL.ToggleField, {
+            label: "Troca automatica ao plugar fone (P2)",
+            description:
+              "Muda o audio para o fone ao conectar no controle e volta para a TV ao remover (funciona ate fora da Steam)",
+            checked: settings.auto_switch_headphone !== false,
+            onChange: (v) => updateSetting("auto_switch_headphone", v),
           })
         )
       ),
