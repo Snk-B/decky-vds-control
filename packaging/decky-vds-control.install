@@ -1,0 +1,40 @@
+_sync_decky_plugin() {
+  local src="/usr/share/decky-vds-control"
+  local synced=0
+  for home in /home/*; do
+    [ -d "$home/homebrew/plugins" ] || continue
+    local dst="$home/homebrew/plugins/VDS-Control"
+    rm -rf "$dst"
+    mkdir -p "$dst"
+    cp -r "$src"/* "$dst/"
+    chown -R root:root "$dst"
+    synced=1
+    echo "==> Installed VDS Control plugin to $dst"
+  done
+  if [ "$synced" -eq 1 ] && systemctl is-active --quiet plugin_loader.service 2>/dev/null; then
+    systemctl restart plugin_loader.service || true
+    echo "==> Restarted plugin_loader.service"
+  elif [ "$synced" -eq 0 ]; then
+    echo "==> Decky Loader ~/homebrew/plugins not found; files installed in $src"
+  fi
+}
+
+post_install() {
+  _sync_decky_plugin
+}
+
+post_upgrade() {
+  _sync_decky_plugin
+}
+
+post_remove() {
+  for home in /home/*; do
+    if [ -d "$home/homebrew/plugins/VDS-Control" ]; then
+      rm -rf "$home/homebrew/plugins/VDS-Control"
+      echo "==> Removed $home/homebrew/plugins/VDS-Control"
+    fi
+  done
+  if systemctl is-active --quiet plugin_loader.service 2>/dev/null; then
+    systemctl restart plugin_loader.service || true
+  fi
+}

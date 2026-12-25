@@ -1,0 +1,23 @@
+# Maintainer: Davidson Braga <snk-b@users.noreply.github.com>
+pkgname=decky-vds-control
+pkgver=1.4.3
+pkgrel=1
+pkgdesc="Complete Sony DualSense & vDS Mango Control Center for Steam Game Mode (Decky Loader)"
+arch=('any')
+url="https://github.com/Snk-B/decky-vds-control"
+license=('MIT')
+depends=('python' 'pipewire-pulse' 'pipewire')
+optdepends=(
+  'vds-mango: Bluetooth DualSense USB emulation (speaker, mic, HD-haptics, adaptive triggers)'
+)
+install=decky-vds-control.install
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Snk-B/decky-vds-control/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -dm755 "${pkgdir}/usr/share/${pkgname}/dist"
+  install -Dm644 plugin.json package.json main.py README.md LICENSE "${pkgdir}/usr/share/${pkgname}/"
+  install -Dm644 dist/index.js "${pkgdir}/usr/share/${pkgname}/dist/index.js"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

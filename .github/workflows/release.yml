@@ -27,16 +27,18 @@ jobs:
           cp -r dist build/VDS-Control/
           cd build
           zip -r "../VDS-Control-${GITHUB_REF_NAME}.zip" VDS-Control
+          cp "../VDS-Control-${GITHUB_REF_NAME}.zip" "../VDS-Control.zip"
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ZIP_FILE="VDS-Control-${GITHUB_REF_NAME}.zip"
+          ZIP_VER="VDS-Control-${GITHUB_REF_NAME}.zip"
+          ZIP_FIXED="VDS-Control.zip"
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" "${ZIP_FILE}" --clobber
+            gh release upload "${GITHUB_REF_NAME}" "${ZIP_VER}" "${ZIP_FIXED}" --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" "${ZIP_FILE}" \
+            gh release create "${GITHUB_REF_NAME}" "${ZIP_VER}" "${ZIP_FIXED}" \
               --title "VDS Control ${GITHUB_REF_NAME}" \
               --generate-notes
           fi
