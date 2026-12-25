@@ -38,6 +38,8 @@ const setMicEnabledApi = callable("set_mic_enabled");
 const setHeadphoneDefaultApi = callable("set_headphone_default");
 const attachControllerApi = callable("attach_controller");
 const installOrStartVdsApi = callable("install_or_start_vds");
+const checkPluginUpdateApi = callable("check_plugin_update");
+const installPluginUpdateApi = callable("install_plugin_update");
 
 const store = {
   vds_installed: true,
@@ -46,6 +48,8 @@ const store = {
   unregistered: [],
   audio: null,
   kyty: null,
+  update: null,
+  notifiedUpdateVer: "",
   lastKytyMtime: 0,
   settings: {
     show_in_header: true,
@@ -62,6 +66,7 @@ const store = {
     lightbar_rgb: "0 210 185",
     auto_switch_headphone: true,
     sync_kyty_speaker: true,
+    check_plugin_updates: true,
   },
   steamLedSynced: false,
   listeners: new Set(),
@@ -117,6 +122,28 @@ async function refreshState() {
       store.unregistered = Array.isArray(st.unregistered) ? st.unregistered : [];
       store.audio = st.audio || null;
       store.kyty = st.kyty || null;
+      store.update = st.update || null;
+
+      // Notify once per new plugin version when available
+      if (
+        store.settings.check_plugin_updates !== false &&
+        store.update?.available &&
+        store.update.latest &&
+        store.notifiedUpdateVer !== store.update.latest &&
+        toaster &&
+        toaster.toast
+      ) {
+        store.notifiedUpdateVer = store.update.latest;
+        try {
+          toaster.toast({
+            title: `VDS Control v${store.update.latest} disponivel`,
+            body: store.update.pacman_managed
+              ? "Atualize pelo pacman -Syu ou pelo painel do VDS Control."
+              : "Abra o VDS Control no menu (...) para atualizar em 1 clique!",
+            duration: 7000,
+          });
+        } catch {}
+      }
 
       // Bidirectional sync: if user changed speaker_volume inside KytyPS5 Home menu, reflect in PipeWire slider
       if (
@@ -697,8 +724,48 @@ function Content() {
   const unregistered = store.unregistered;
   const audio = store.audio;
   const kyty = store.kyty;
+  const update = store.update;
   const settings = store.settings;
   const primaryVds = controllers.find((c) => c.source === "vds");
+  const [updating, setUpdating] = React.useState(false);
+
+  const onCheckUpdate = async () => {
+    setLoading(true);
+    try {
+      const u = await checkPluginUpdateApi();
+      store.update = u || null;
+      store.emit();
+      if (toaster && toaster.toast) {
+        toaster.toast({
+          title: "VDS Control",
+          body: u?.available
+            ? `Nova versao v${u.latest} disponivel!`
+            : `Voce ja esta na versao mais recente (v${u?.current || "1.4.4"}).`,
+          duration: 4500,
+        });
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const onInstallUpdate = async () => {
+    setUpdating(true);
+    try {
+      const res = await installPluginUpdateApi();
+      if (toaster && toaster.toast) {
+        toaster.toast({
+          title: "VDS Control",
+          body: res?.ok
+            ? `Atualizado para v${res.version}! Reiniciando Decky...`
+            : `Erro ao atualizar: ${res?.error || "falha"}`,
+          duration: 6000,
+        });
+      }
+    } finally {
+      setUpdating(false);
+    }
+  };
 
   const onManualRefresh = async () => {
     setLoading(true);
@@ -744,6 +811,29 @@ function Content() {
   return h(
     "div",
     null,
+    // Update Banner (shown when a newer GitHub release is available)
+    update?.available &&
+      h(
+        DFL.PanelSection,
+        { title: `Atualizacao Disponivel (v${update.latest})` },
+        h(
+          DFL.PanelSectionRow,
+          null,
+          h(
+            DFL.ButtonItem,
+            {
+              layout: "below",
+              description: update.pacman_managed
+                ? `Versao atual: v${update.current} • Instalado via pacman (voce pode atualizar via pacman -Syu ou aplicar aqui)`
+                : `Versao atual: v${update.current} → Nova versao: v${update.latest}`,
+              disabled: updating,
+              onClick: onInstallUpdate,
+            },
+            updating ? "Baixando e instalando..." : `Atualizar para v${update.latest}`
+          )
+        )
+      ),
+
     // Setup Banner (only shown if vDS Mango is missing or stopped)
     (!store.vds_installed || !store.vds_running) &&
       h(
@@ -1299,6 +1389,25 @@ function Content() {
           checked: settings.new_controller_notify !== false,
           onChange: (v) => updateSetting("new_controller_notify", v),
         })
+      ),
+      h(
+        DFL.PanelSectionRow,
+        null,
+        h(DFL.ToggleField, {
+          label: "Avisar atualizacoes do plugin",
+          description: `Versao atual: v${update?.current || "1.4.4"}`,
+          checked: settings.check_plugin_updates !== false,
+          onChange: (v) => updateSetting("check_plugin_updates", v),
+        })
+      ),
+      h(
+        DFL.PanelSectionRow,
+        null,
+        h(
+          DFL.ButtonItem,
+          { layout: "below", disabled: loading || updating, onClick: onCheckUpdate },
+          loading ? "Verificando..." : "Verificar atualizacoes"
+        )
       )
     )
   );

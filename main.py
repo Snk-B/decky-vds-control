@@ -14,19 +14,26 @@ import threading
 import time
 import urllib.request
 import wave
+import zipfile
 import decky
 
 SETTINGS_DIR = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR)
+PLUGIN_DIR = os.path.join(decky.DECKY_PLUGIN_DIR)
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 FW_CACHE_FILE = os.path.join(SETTINGS_DIR, "fw_cache.json")
+UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
+GITHUB_REPO = "Snk-B/decky-vds-control"
+PLUGIN_VERSION = "1.4.4"
 
 _SETTINGS_LOCK = threading.Lock()
 _LED_ANIM_LOCK = threading.Lock()
 _TRIGGER_TEST_LOCK = threading.Lock()
+_UPDATE_LOCK = threading.Lock()
 _HW_INFO_CACHE = {"key": None, "data": {}}
 _FW_LAST_FAIL_TS = 0.0
+_UPDATE_LAST_FAIL_TS = 0.0
 
 DEFAULT_SETTINGS = {
     "show_in_header": True,
@@ -43,6 +50,7 @@ DEFAULT_SETTINGS = {
     "lightbar_rgb": "0 210 185",       # "R G B" synced with Steam / preset
     "auto_switch_headphone": True,     # Auto-route audio to DualSense P2 when headset plugged in
     "sync_kyty_speaker": True,         # Sync DualSense speaker volume with KytyPS5-Native (if installed)
+    "check_plugin_updates": True,      # Notify & allow 1-click self-update from GitHub Releases
 }
 
 
@@ -794,6 +802,155 @@ def _get_latest_sony_fw_sync():
     return latest
 
 
+def _parse_ver_tuple(v):
+    nums = re.findall(r"\d+", str(v or ""))
+    return tuple(int(n) for n in nums[:4]) if nums else (0,)
+
+
+def _is_pacman_managed():
+    if not shutil.which("pacman"):
+        return False
+    try:
+        r = subprocess.run(["pacman", "-Q", "decky-vds-control"], capture_output=True, timeout=2)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _check_plugin_update_sync(force=False):
+    """Check GitHub latest release for VDS Control (cached 6h, 1h backoff on offline)."""
+    global _UPDATE_LAST_FAIL_TS
+    now = time.time()
+    if not force:
+        try:
+            if os.path.exists(UPDATE_CACHE_FILE):
+                with open(UPDATE_CACHE_FILE, "r", encoding="utf-8") as f:
+                    cache = json.load(f)
+                if now - cache.get("ts", 0) < 21600 and cache.get("latest"):
+                    latest = str(cache["latest"])
+                    return {
+                        "current": PLUGIN_VERSION,
+                        "latest": latest,
+                        "available": _parse_ver_tuple(latest) > _parse_ver_tuple(PLUGIN_VERSION),
+                        "download_url": str(cache.get("download_url", "")),
+                        "pacman_managed": _is_pacman_managed(),
+                    }
+        except Exception:
+            pass
+        if _UPDATE_LAST_FAIL_TS and (now - _UPDATE_LAST_FAIL_TS) < 3600:
+            return {"current": PLUGIN_VERSION, "latest": PLUGIN_VERSION, "available": False, "download_url": "", "pacman_managed": _is_pacman_managed()}
+
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+            headers={
+                "User-Agent": f"VDS-Control-Decky/{PLUGIN_VERSION}",
+                "Accept": "application/vnd.github+json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            rel = json.loads(resp.read().decode("utf-8", errors="replace"))
+        tag = str(rel.get("tag_name", "")).strip()
+        latest = tag.lstrip("vV")
+        dl_url = ""
+        for asset in rel.get("assets", []):
+            name = str(asset.get("name", ""))
+            url = str(asset.get("browser_download_url", ""))
+            if name == "VDS-Control.zip" or (name.startswith("VDS-Control-") and name.endswith(".zip")):
+                dl_url = url
+                if name == "VDS-Control.zip":
+                    break
+        if latest:
+            os.makedirs(SETTINGS_DIR, exist_ok=True)
+            tmp_f = UPDATE_CACHE_FILE + ".tmp"
+            with open(tmp_f, "w", encoding="utf-8") as f:
+                json.dump({"ts": now, "latest": latest, "download_url": dl_url}, f)
+            os.replace(tmp_f, UPDATE_CACHE_FILE)
+            return {
+                "current": PLUGIN_VERSION,
+                "latest": latest,
+                "available": _parse_ver_tuple(latest) > _parse_ver_tuple(PLUGIN_VERSION),
+                "download_url": dl_url,
+                "pacman_managed": _is_pacman_managed(),
+            }
+    except Exception as e:
+        _UPDATE_LAST_FAIL_TS = now
+        decky.logger.warning(f"VDS Control: update check failed: {e}")
+
+    return {"current": PLUGIN_VERSION, "latest": PLUGIN_VERSION, "available": False, "download_url": "", "pacman_managed": _is_pacman_managed()}
+
+
+def _install_plugin_update_sync():
+    """Download latest official VDS-Control ZIP from GitHub Releases, verify, apply, and restart plugin_loader."""
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "Atualizacao ja em andamento"}
+    try:
+        info = _check_plugin_update_sync(force=True)
+        if not info.get("available"):
+            return {"ok": False, "error": f"Voce ja esta na versao mais recente (v{PLUGIN_VERSION})"}
+        dl_url = info.get("download_url") or f"https://github.com/{GITHUB_REPO}/releases/latest/download/VDS-Control.zip"
+        allowed_prefix = f"https://github.com/{GITHUB_REPO}/releases/"
+        if not dl_url.startswith(allowed_prefix):
+            return {"ok": False, "error": "URL de download nao autorizada"}
+
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        zip_tmp = os.path.join(SETTINGS_DIR, "update.zip.tmp")
+        extract_dir = os.path.join(SETTINGS_DIR, "update_extract_tmp")
+        if os.path.exists(extract_dir):
+            shutil.rmtree(extract_dir, ignore_errors=True)
+
+        req = urllib.request.Request(dl_url, headers={"User-Agent": f"VDS-Control-Decky/{PLUGIN_VERSION}"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            with open(zip_tmp, "wb") as f:
+                shutil.copyfileobj(resp, f)
+
+        with zipfile.ZipFile(zip_tmp, "r") as zf:
+            # Guard against zip-slip path traversal
+            for member in zf.namelist():
+                norm = os.path.normpath(member)
+                if norm.startswith("..") or os.path.isabs(norm):
+                    raise ValueError("Invalid path inside update archive")
+            zf.extractall(extract_dir)
+
+        src_root = os.path.join(extract_dir, "VDS-Control")
+        if not os.path.isdir(src_root):
+            src_root = extract_dir
+
+        for req_file in ("main.py", "plugin.json", "package.json", os.path.join("dist", "index.js")):
+            if not os.path.isfile(os.path.join(src_root, req_file)):
+                raise ValueError(f"Arquivo obrigatorio ausente no pacote: {req_file}")
+
+        # Validate Python syntax before touching installed plugin
+        chk = subprocess.run(["python3", "-m", "py_compile", os.path.join(src_root, "main.py")], capture_output=True, text=True, timeout=10)
+        if chk.returncode != 0:
+            raise ValueError(f"Falha de sintaxe no pacote baixado: {chk.stderr}")
+
+        # Copy updated files atomically over PLUGIN_DIR
+        os.makedirs(os.path.join(PLUGIN_DIR, "dist"), exist_ok=True)
+        for rel in ("main.py", "plugin.json", "package.json", "README.md", "LICENSE", os.path.join("dist", "index.js")):
+            s = os.path.join(src_root, rel)
+            d = os.path.join(PLUGIN_DIR, rel)
+            if os.path.isfile(s):
+                tmp_d = d + ".new"
+                shutil.copy2(s, tmp_d)
+                os.replace(tmp_d, d)
+
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        try:
+            os.remove(zip_tmp)
+        except OSError:
+            pass
+
+        # Restart plugin_loader.service slightly delayed so RPC response reaches UI cleanly
+        subprocess.Popen(["sh", "-c", "sleep 1.2 && systemctl restart plugin_loader.service"], start_new_session=True)
+        return {"ok": True, "version": info["latest"]}
+    except Exception as e:
+        decky.logger.error(f"VDS Control: self-update error: {e}")
+        return {"ok": False, "error": str(e)}
+    finally:
+        _UPDATE_LOCK.release()
+
+
 def _query_state_sync():
     vds_installed = bool(shutil.which("vdsd") or os.path.exists("/usr/bin/vdsd"))
     vds_running = os.path.exists(VDS_SOCK)
@@ -889,6 +1046,7 @@ def _query_state_sync():
         "unregistered": unregistered,
         "audio": audio,
         "kyty": _get_kyty_speaker_info_sync(),
+        "update": _check_plugin_update_sync(force=False),
     }
 
 
@@ -1022,15 +1180,21 @@ class Plugin:
     async def _main(self):
         os.makedirs(SETTINGS_DIR, exist_ok=True)
         self._headset_task = asyncio.create_task(self._headset_watch_loop())
-        decky.logger.info("VDS Control v1.4.3 initialized")
+        decky.logger.info(f"VDS Control v{PLUGIN_VERSION} initialized")
 
     async def _unload(self):
         if self._headset_task and not self._headset_task.done():
             self._headset_task.cancel()
-        decky.logger.info("VDS Control v1.4.3 unloaded")
+        decky.logger.info(f"VDS Control v{PLUGIN_VERSION} unloaded")
 
     async def get_state(self):
         return await asyncio.to_thread(_query_state_sync)
+
+    async def check_plugin_update(self):
+        return await asyncio.to_thread(_check_plugin_update_sync, True)
+
+    async def install_plugin_update(self):
+        return await asyncio.to_thread(_install_plugin_update_sync)
 
     async def set_audio_volumes(self, speaker_vol, haptics_vol, play_chime=False, sync_kyty=False):
         return await asyncio.to_thread(_set_dualsense_volumes_sync, speaker_vol, haptics_vol, play_chime, sync_kyty)

@@ -1,6 +1,6 @@
 # Maintainer: Davidson Braga <snk-b@users.noreply.github.com>
 pkgname=decky-vds-control
-pkgver=1.4.3
+pkgver=1.4.4
 pkgrel=1
 pkgdesc="Complete Sony DualSense & vDS Mango Control Center for Steam Game Mode (Decky Loader)"
 arch=('any')

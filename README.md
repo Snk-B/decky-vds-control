@@ -19,6 +19,7 @@ A **Decky Loader** plugin for Steam Game Mode (CachyOS / SteamOS / AMD BC-250) t
   - **HD-Haptics audio gain** (`0–100%`), **Microphone mute/unmute**, **Headphone jack (P2) default output toggle**, and optional **Auto-switch on P2 headset plug/unplug** (runs in background via `/run/vdsd.sock`, working even when Steam is closed).
   - **Bidirectional Steam Lightbar Sync:** lightbar brightness (`0–100%`) and color presets (*Steam Cyan*, *PS5 Blue*, *Ice White*, *Green*, *Purple*, *Red*, *Custom Steam*, *Off*) stay automatically synchronized between VDS Control and Steam's controller settings.
   - Built-in hardware tests: **Test Vibration (`buzz`)**, **Test Adaptive Triggers (L2/R2)**, and **Test Lightbar (breathing glow)**.
+  - **Built-in 1-Click Auto-Updater:** checks GitHub Releases every 6h, shows a Steam toast popup when a new version is out, and updates the plugin directly from the panel (or respects `pacman` when installed via `PKGBUILD`).
 
 ## Requirements
 
