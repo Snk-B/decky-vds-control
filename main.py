@@ -42,6 +42,7 @@ DEFAULT_SETTINGS = {
     "lightbar_brightness": 100,        # 0..100 (%) synced with Steam
     "lightbar_rgb": "0 210 185",       # "R G B" synced with Steam / preset
     "auto_switch_headphone": True,     # Auto-route audio to DualSense P2 when headset plugged in
+    "sync_kyty_speaker": True,         # Sync DualSense speaker volume with KytyPS5-Native (if installed)
 }
 
 
@@ -638,7 +639,92 @@ def _test_adaptive_triggers_sync():
         _TRIGGER_TEST_LOCK.release()
 
 
-def _set_dualsense_volumes_sync(speaker_vol, haptics_vol, play_chime=False):
+def _get_desktop_user_home():
+    user, uid = _resolve_desktop_user()
+    if user:
+        try:
+            pw = pwd.getpwnam(user)
+            return pw.pw_dir, pw.pw_uid, pw.pw_gid
+        except KeyError:
+            pass
+    return os.path.expanduser("~"), os.getuid(), os.getgid()
+
+
+def _get_kyty_speaker_info_sync():
+    """Detect KytyPS5-Native installation and read DualSense speaker_volume (0-200)."""
+    home, _, _ = _get_desktop_user_home()
+    cfg_dir = os.path.join(home, ".config", "KytyPS5-Native")
+    installed = (
+        os.path.isdir(cfg_dir)
+        or os.path.exists("/usr/bin/kytyps5-run")
+        or os.path.exists("/usr/lib/kytyps5-native")
+    )
+    if not installed:
+        return {"installed": False, "speaker_vol": 100, "mtime": 0.0}
+
+    profile_path = os.path.join(cfg_dir, "controllers", "dualsense")
+    vol = 100
+    mtime = 0.0
+    try:
+        if os.path.exists(profile_path):
+            mtime = os.path.getmtime(profile_path)
+            with open(profile_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    m = re.match(r"^(?:[A-Za-z0-9_-]+\.)?speaker_volume\s*=\s*(\d+)", s)
+                    if m:
+                        vol = max(0, min(200, int(m.group(1))))
+    except Exception as e:
+        decky.logger.warning(f"VDS Control: kyty profile read error: {e}")
+    return {"installed": True, "speaker_vol": vol, "mtime": mtime}
+
+
+def _set_kyty_speaker_vol_sync(vol):
+    """Update speaker_volume (0-200) in KytyPS5-Native controllers/dualsense atomically, preserving file ownership."""
+    home, uid, gid = _get_desktop_user_home()
+    ctrl_dir = os.path.join(home, ".config", "KytyPS5-Native", "controllers")
+    profile_path = os.path.join(ctrl_dir, "dualsense")
+    v = max(0, min(200, int(round(vol))))
+    try:
+        os.makedirs(ctrl_dir, exist_ok=True)
+        lines = []
+        if os.path.exists(profile_path):
+            with open(profile_path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        updated = False
+        new_lines = []
+        for line in lines:
+            s = line.strip()
+            if s and not s.startswith("#") and re.match(r"^(?:[A-Za-z0-9_-]+\.)?speaker_volume\s*=", s):
+                key = s.split("=", 1)[0].strip()
+                new_lines.append(f"{key}={v}")
+                updated = True
+            else:
+                new_lines.append(line)
+        if not updated:
+            if not new_lines:
+                new_lines.append("# KytyPS5-Native controller profile for DualSense controllers")
+            new_lines.append(f"speaker_volume={v}")
+
+        tmp_path = profile_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(new_lines) + "\n")
+        if os.getuid() == 0 and uid >= 1000:
+            try:
+                os.chown(ctrl_dir, uid, gid)
+                os.chown(tmp_path, uid, gid)
+            except OSError:
+                pass
+        os.replace(tmp_path, profile_path)
+        return {"ok": True, "speaker_vol": v, "mtime": os.path.getmtime(profile_path)}
+    except Exception as e:
+        decky.logger.warning(f"VDS Control: kyty profile write error: {e}")
+        return {"ok": False, "error": str(e)}
+
+
+def _set_dualsense_volumes_sync(speaker_vol, haptics_vol, play_chime=False, sync_kyty=False):
     info = _get_dualsense_sink_info()
     if not info:
         return {"ok": False, "error": "DualSense audio sink not found"}
@@ -658,9 +744,15 @@ def _set_dualsense_volumes_sync(speaker_vol, haptics_vol, play_chime=False):
             ],
             timeout=2,
         )
+        kyty_res = None
+        if sync_kyty:
+            kyty_info = _get_kyty_speaker_info_sync()
+            if kyty_info.get("installed"):
+                kyty_vol = max(0, min(200, int(round(sp * 2))))
+                kyty_res = _set_kyty_speaker_vol_sync(kyty_vol)
         if res.returncode == 0 and play_chime and sp > 0:
             _play_speaker_chime_sync(info["sink"], info.get("serial", ""))
-        return {"ok": res.returncode == 0, "speaker_vol": sp, "haptics_vol": hp}
+        return {"ok": res.returncode == 0, "speaker_vol": sp, "haptics_vol": hp, "kyty": kyty_res}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -796,6 +888,7 @@ def _query_state_sync():
         "controllers": controllers,
         "unregistered": unregistered,
         "audio": audio,
+        "kyty": _get_kyty_speaker_info_sync(),
     }
 
 
@@ -929,18 +1022,21 @@ class Plugin:
     async def _main(self):
         os.makedirs(SETTINGS_DIR, exist_ok=True)
         self._headset_task = asyncio.create_task(self._headset_watch_loop())
-        decky.logger.info("VDS Control v1.4.2 initialized")
+        decky.logger.info("VDS Control v1.4.3 initialized")
 
     async def _unload(self):
         if self._headset_task and not self._headset_task.done():
             self._headset_task.cancel()
-        decky.logger.info("VDS Control v1.4.2 unloaded")
+        decky.logger.info("VDS Control v1.4.3 unloaded")
 
     async def get_state(self):
         return await asyncio.to_thread(_query_state_sync)
 
-    async def set_audio_volumes(self, speaker_vol, haptics_vol, play_chime=False):
-        return await asyncio.to_thread(_set_dualsense_volumes_sync, speaker_vol, haptics_vol, play_chime)
+    async def set_audio_volumes(self, speaker_vol, haptics_vol, play_chime=False, sync_kyty=False):
+        return await asyncio.to_thread(_set_dualsense_volumes_sync, speaker_vol, haptics_vol, play_chime, sync_kyty)
+
+    async def set_kyty_speaker_vol(self, vol):
+        return await asyncio.to_thread(_set_kyty_speaker_vol_sync, vol)
 
     async def play_speaker_chime(self):
         return await asyncio.to_thread(_play_speaker_chime_sync)

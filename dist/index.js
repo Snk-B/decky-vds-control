@@ -26,6 +26,7 @@ const getStateApi = callable("get_state");
 const getSettingsApi = callable("get_settings");
 const setSettingsApi = callable("set_settings");
 const setAudioVolumesApi = callable("set_audio_volumes");
+const setKytySpeakerVolApi = callable("set_kyty_speaker_vol");
 const playSpeakerChimeApi = callable("play_speaker_chime");
 const updateControllerVdsApi = callable("update_controller_vds");
 const buzzControllerApi = callable("buzz_controller");
@@ -44,6 +45,8 @@ const store = {
   controllers: [],
   unregistered: [],
   audio: null,
+  kyty: null,
+  lastKytyMtime: 0,
   settings: {
     show_in_header: true,
     show_percentage: true,
@@ -58,6 +61,7 @@ const store = {
     lightbar_brightness: 100,
     lightbar_rgb: "0 210 185",
     auto_switch_headphone: true,
+    sync_kyty_speaker: true,
   },
   steamLedSynced: false,
   listeners: new Set(),
@@ -112,6 +116,25 @@ async function refreshState() {
       store.controllers = Array.isArray(st.controllers) ? st.controllers : [];
       store.unregistered = Array.isArray(st.unregistered) ? st.unregistered : [];
       store.audio = st.audio || null;
+      store.kyty = st.kyty || null;
+
+      // Bidirectional sync: if user changed speaker_volume inside KytyPS5 Home menu, reflect in PipeWire slider
+      if (
+        store.kyty?.installed &&
+        store.settings.sync_kyty_speaker !== false &&
+        store.audio &&
+        typeof store.kyty.mtime === "number" &&
+        store.kyty.mtime > 0
+      ) {
+        if (store.lastKytyMtime > 0 && store.kyty.mtime > store.lastKytyMtime) {
+          const mappedVol = Math.max(0, Math.min(100, Math.round(store.kyty.speaker_vol / 2)));
+          if (Math.abs((store.audio.speaker_vol ?? 50) - mappedVol) >= 2) {
+            store.audio = { ...store.audio, speaker_vol: mappedVol };
+            setAudioVolumesApi(mappedVol, store.audio.haptics_vol ?? 90, false, false).catch(() => {});
+          }
+        }
+        store.lastKytyMtime = store.kyty.mtime;
+      }
 
       const lowLimit = store.settings.red_threshold || 20;
       if (store.settings.low_battery_notify && toaster && toaster.toast) {
@@ -380,16 +403,42 @@ function applyLightbarSynced(preset, brightnessPct) {
 
 let audioDebounceTimer = null;
 function updateAudioVolumes(speakerVol, hapticsVol, playChime) {
+  const syncKyty = !!(store.kyty?.installed && store.settings.sync_kyty_speaker !== false);
   if (store.audio) {
     store.audio = { ...store.audio, speaker_vol: speakerVol, haptics_vol: hapticsVol };
-    store.emit();
   }
+  if (syncKyty && store.kyty) {
+    store.kyty = { ...store.kyty, speaker_vol: Math.max(0, Math.min(200, Math.round(speakerVol * 2))) };
+  }
+  store.emit();
   if (audioDebounceTimer) clearTimeout(audioDebounceTimer);
   audioDebounceTimer = setTimeout(async () => {
     try {
-      await setAudioVolumesApi(speakerVol, hapticsVol, !!playChime);
+      const res = await setAudioVolumesApi(speakerVol, hapticsVol, !!playChime, syncKyty);
+      if (res?.kyty?.mtime) {
+        store.lastKytyMtime = res.kyty.mtime;
+      }
     } catch (e) {
       console.error("VDS Control setAudioVolumes error", e);
+    }
+  }, 180);
+}
+
+let kytyVolDebounceTimer = null;
+function updateKytySpeakerVol(vol) {
+  if (store.kyty) {
+    store.kyty = { ...store.kyty, speaker_vol: vol };
+    store.emit();
+  }
+  if (kytyVolDebounceTimer) clearTimeout(kytyVolDebounceTimer);
+  kytyVolDebounceTimer = setTimeout(async () => {
+    try {
+      const res = await setKytySpeakerVolApi(vol);
+      if (res?.mtime) {
+        store.lastKytyMtime = res.mtime;
+      }
+    } catch (e) {
+      console.error("VDS Control setKytySpeakerVol error", e);
     }
   }, 180);
 }
@@ -647,6 +696,7 @@ function Content() {
   const controllers = store.controllers;
   const unregistered = store.unregistered;
   const audio = store.audio;
+  const kyty = store.kyty;
   const settings = store.settings;
   const primaryVds = controllers.find((c) => c.source === "vds");
 
@@ -972,7 +1022,10 @@ function Content() {
           null,
           h(DFL.SliderField, {
             label: "Alto-falante do controle",
-            description: "Toca um sininho no controle ao ajustar",
+            description:
+              kyty?.installed && settings.sync_kyty_speaker !== false
+                ? `Toca um sininho ao ajustar • KytyPS5 sincronizado (${kyty.speaker_vol}%)`
+                : "Toca um sininho no controle ao ajustar",
             value: audio.speaker_vol,
             min: 0,
             max: 150,
@@ -982,6 +1035,37 @@ function Content() {
             onChange: (v) => updateAudioVolumes(v, audio.haptics_vol, true),
           })
         ),
+        kyty?.installed &&
+          h(
+            DFL.PanelSectionRow,
+            null,
+            h(DFL.ToggleField, {
+              label: "Sincronizar alto-falante com KytyPS5",
+              description:
+                settings.sync_kyty_speaker !== false
+                  ? `Automatico — KytyPS5 em ${kyty.speaker_vol}% (ajusta os dois juntos)`
+                  : "Desligado — controle independente do KytyPS5 abaixo",
+              checked: settings.sync_kyty_speaker !== false,
+              onChange: (v) => updateSetting("sync_kyty_speaker", v),
+            })
+          ),
+        kyty?.installed &&
+          settings.sync_kyty_speaker === false &&
+          h(
+            DFL.PanelSectionRow,
+            null,
+            h(DFL.SliderField, {
+              label: "Alto-falante no KytyPS5",
+              description: "Ganho salvo em controllers/dualsense (padrao: 100%)",
+              value: kyty.speaker_vol ?? 100,
+              min: 0,
+              max: 200,
+              step: 10,
+              showValue: true,
+              valueSuffix: "%",
+              onChange: (v) => updateKytySpeakerVol(v),
+            })
+          ),
         h(
           DFL.PanelSectionRow,
           null,
@@ -1237,6 +1321,7 @@ const index = definePlugin(() => {
     onDismount() {
       clearInterval(timer);
       if (audioDebounceTimer) clearTimeout(audioDebounceTimer);
+      if (kytyVolDebounceTimer) clearTimeout(kytyVolDebounceTimer);
       if (vdsDebounceTimer) clearTimeout(vdsDebounceTimer);
       if (steamLedSaveTimer) clearTimeout(steamLedSaveTimer);
       routerHook.removeGlobalComponent("VdsBatteryGlobal");

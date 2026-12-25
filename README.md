@@ -15,7 +15,7 @@ A **Decky Loader** plugin for Steam Game Mode (CachyOS / SteamOS / AMD BC-250) t
   - Guided **Install / Start vDS Mango** setup card when `vdsd` is not yet installed or running.
   - Firmware version display + hardware revision detection (`BDM-010`–`BDM-050` / DualSense Edge) + optional Sony latest firmware check.
 - **Live Audio, Microphone, Triggers & Lightbar Controls:**
-  - **Controller speaker volume** (`0–150%`) with a gentle PS5-style chime played exclusively through the DualSense PipeWire sink (`pw-play --target <serial>`).
+  - **Controller speaker volume** (`0–150%`) with a PS5-style chime played exclusively through the DualSense PipeWire sink (`pw-play --target <serial>`), plus optional **KytyPS5-Native speaker sync** (auto-detected when KytyPS5 is installed, supporting automatic bidirectional sync or a dedicated `0–200%` KytyPS5 slider).
   - **HD-Haptics audio gain** (`0–100%`), **Microphone mute/unmute**, **Headphone jack (P2) default output toggle**, and optional **Auto-switch on P2 headset plug/unplug** (runs in background via `/run/vdsd.sock`, working even when Steam is closed).
   - **Bidirectional Steam Lightbar Sync:** lightbar brightness (`0–100%`) and color presets (*Steam Cyan*, *PS5 Blue*, *Ice White*, *Green*, *Purple*, *Red*, *Custom Steam*, *Off*) stay automatically synchronized between VDS Control and Steam's controller settings.
   - Built-in hardware tests: **Test Vibration (`buzz`)**, **Test Adaptive Triggers (L2/R2)**, and **Test Lightbar (breathing glow)**.
