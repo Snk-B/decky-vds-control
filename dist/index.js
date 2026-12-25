@@ -740,7 +740,7 @@ function Content() {
           title: "VDS Control",
           body: u?.available
             ? `Nova versao v${u.latest} disponivel!`
-            : `Voce ja esta na versao mais recente (v${u?.current || "1.4.4"}).`,
+            : `Voce ja esta na versao mais recente (v${u?.current || "1.5.0"}).`,
           duration: 4500,
         });
       }
@@ -1395,7 +1395,7 @@ function Content() {
         null,
         h(DFL.ToggleField, {
           label: "Avisar atualizacoes do plugin",
-          description: `Versao atual: v${update?.current || "1.4.4"}`,
+          description: `Versao atual: v${update?.current || "1.5.0"}`,
           checked: settings.check_plugin_updates !== false,
           onChange: (v) => updateSetting("check_plugin_updates", v),
         })

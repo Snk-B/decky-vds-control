@@ -39,7 +39,12 @@ A **Decky Loader** plugin for Steam Game Mode (CachyOS / SteamOS / AMD BC-250) t
 
 *(You can also download `VDS-Control.zip` from the [Releases](https://github.com/Snk-B/decky-vds-control/releases/latest) page and use **Install Plugin from ZIP**.)*
 
-### Option 2 — Arch Linux / CachyOS Package (`PKGBUILD`)
+### Option 2 — Arch Linux / CachyOS (`pacman` via `Snk-B/bc250-packages` or `PKGBUILD`)
+If you already have the [`Snk-B/bc250-packages`](https://github.com/Snk-B/bc250-packages) repository enabled in `/etc/pacman.conf`:
+```bash
+sudo pacman -Sy decky-vds-control
+```
+Or build locally from source:
 ```bash
 git clone https://github.com/Snk-B/decky-vds-control.git
 cd decky-vds-control/packaging

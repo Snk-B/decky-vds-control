@@ -25,7 +25,7 @@ UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
 GITHUB_REPO = "Snk-B/decky-vds-control"
-PLUGIN_VERSION = "1.4.4"
+PLUGIN_VERSION = "1.5.0"
 
 _SETTINGS_LOCK = threading.Lock()
 _LED_ANIM_LOCK = threading.Lock()
