@@ -145,33 +145,12 @@ async function refreshState() {
         } catch {}
       }
 
-      // Bidirectional sync: if user changed speaker_volume inside KytyPS5 Home menu, reflect in PipeWire slider
-      if (
-        store.kyty?.installed &&
-        store.settings.sync_kyty_speaker !== false &&
-        store.audio &&
-        typeof store.kyty.mtime === "number" &&
-        store.kyty.mtime > 0
-      ) {
-        if (store.lastKytyMtime > 0 && store.kyty.mtime > store.lastKytyMtime) {
-          const mappedVol = Math.max(0, Math.min(100, Math.round(store.kyty.speaker_vol / 2)));
-          if (Math.abs((store.audio.speaker_vol ?? 50) - mappedVol) >= 2) {
-            store.audio = { ...store.audio, speaker_vol: mappedVol };
-            setAudioVolumesApi(mappedVol, store.audio.haptics_vol ?? 90, false, false).catch(() => {});
-          }
-        }
-        store.lastKytyMtime = store.kyty.mtime;
-      }
-
       const lowLimit = store.settings.red_threshold || 20;
       if (store.settings.low_battery_notify && toaster && toaster.toast) {
         for (const c of store.controllers) {
           if (typeof c.battery !== "number") continue;
           if (!c.charging && c.battery <= lowLimit && !store.notifiedLow.has(c.address)) {
             store.notifiedLow.add(c.address);
-            if (store.settings.low_battery_led_flash !== false) {
-              flashLowBatteryLedApi().catch(() => {});
-            }
             try {
               toaster.toast({
                 title: "DualSense — Bateria Fraca",
@@ -1375,7 +1354,7 @@ function Content() {
         null,
         h(DFL.ToggleField, {
           label: "Glow vermelho no LED (bateria fraca)",
-          description: "Efeito respiracao suave (fade in/out) em vermelho na lightbar",
+          description: `Pulso vermelho suave a cada 60s em <= ${settings.red_threshold ?? 20}% (funciona ate em jogos do Kyty)`,
           checked: settings.low_battery_led_flash !== false,
           onChange: (v) => updateSetting("low_battery_led_flash", v),
         })
@@ -1395,7 +1374,7 @@ function Content() {
         null,
         h(DFL.ToggleField, {
           label: "Avisar atualizacoes do plugin",
-          description: `Versao atual: v${update?.current || "1.5.0"}`,
+          description: `Versao atual: v${update?.current || "1.5.1"}`,
           checked: settings.check_plugin_updates !== false,
           onChange: (v) => updateSetting("check_plugin_updates", v),
         })

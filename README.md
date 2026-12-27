@@ -8,18 +8,18 @@ A **Decky Loader** plugin for Steam Game Mode (CachyOS / SteamOS / AMD BC-250) t
   - Displays a DualSense icon, battery level bar, and percentage directly in the Steam Game Mode header (supports multiple DualSense controllers simultaneously).
   - **Customizable color themes:** *Traffic Light* (green / yellow / red with user-defined `%` thresholds) or *Official Steam* (clean white).
   - **Configurable position:** before the notification bell, before the network icon, or next to the clock.
-  - **Low-battery alerts:** Steam toast notification + smooth red breathing glow on the DualSense lightbar.
+  - **Low-battery alerts:** Steam toast notification + periodic smooth red breathing glow on the DualSense lightbar (repeats every 60s while `<= threshold` and discharging, running in the background even when Steam is closed during KytyPS5-Native games).
 - **Direct `vds-mango` Integration (`/run/vdsd.sock`):**
   - Live tuning of **HD-Haptics strength**, **Rumble strength**, **Audio buffer latency** (`32`–`128`), and **Touchpad click** (`strong` / `medium` / `weak` / `off`).
   - Automatic toast popup when a new Bluetooth DualSense is paired, with 1-click **Attach to vDS Mango**.
   - Guided **Install / Start vDS Mango** setup card when `vdsd` is not yet installed or running.
   - Firmware version display + hardware revision detection (`BDM-010`–`BDM-050` / DualSense Edge) + optional Sony latest firmware check.
 - **Live Audio, Microphone, Triggers & Lightbar Controls:**
-  - **Controller speaker volume** (`0–150%`) with a PS5-style chime played exclusively through the DualSense PipeWire sink (`pw-play --target <serial>`), plus optional **KytyPS5-Native speaker sync** (auto-detected when KytyPS5 is installed, supporting automatic bidirectional sync or a dedicated `0–200%` KytyPS5 slider).
+  - **Controller speaker volume** (`0–150%`) with a PS5-style chime played exclusively through the DualSense PipeWire sink (`pw-play --target <serial>`), plus optional **KytyPS5-Native speaker sync** (auto-detected when KytyPS5 is installed, supporting automatic bidirectional background sync even while Steam is closed, auto-registration in `keep-plugins`, or a dedicated `0–200%` KytyPS5 slider).
   - **HD-Haptics audio gain** (`0–100%`), **Microphone mute/unmute**, **Headphone jack (P2) default output toggle**, and optional **Auto-switch on P2 headset plug/unplug** (runs in background via `/run/vdsd.sock`, working even when Steam is closed).
   - **Bidirectional Steam Lightbar Sync:** lightbar brightness (`0–100%`) and color presets (*Steam Cyan*, *PS5 Blue*, *Ice White*, *Green*, *Purple*, *Red*, *Custom Steam*, *Off*) stay automatically synchronized between VDS Control and Steam's controller settings.
   - Built-in hardware tests: **Test Vibration (`buzz`)**, **Test Adaptive Triggers (L2/R2)**, and **Test Lightbar (breathing glow)**.
-  - **Built-in 1-Click Auto-Updater:** checks GitHub Releases every 6h, shows a Steam toast popup when a new version is out, and updates the plugin directly from the panel (or respects `pacman` when installed via `PKGBUILD`).
+  - **Built-in 1-Click Auto-Updater:** checks GitHub Releases every 6h (using system CA bundle for Decky v4 SSL compatibility), shows a Steam toast popup when a new version is out, and updates the plugin directly from the panel (or respects `pacman` when installed via `PKGBUILD`).
 
 ## Requirements
 

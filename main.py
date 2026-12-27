@@ -8,6 +8,7 @@ import pwd
 import re
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import threading
@@ -25,7 +26,29 @@ UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
 GITHUB_REPO = "Snk-B/decky-vds-control"
-PLUGIN_VERSION = "1.5.0"
+PLUGIN_VERSION = "1.5.1"
+
+_SSL_CONTEXT = None
+
+
+def _get_ssl_context():
+    """Return an SSLContext using system CA bundle (fixes PyInstaller Decky v4 cert lookup)."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    for ca_path in (
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ):
+        if os.path.isfile(ca_path):
+            try:
+                _SSL_CONTEXT = ssl.create_default_context(cafile=ca_path)
+                return _SSL_CONTEXT
+            except Exception:
+                pass
+    _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
 
 _SETTINGS_LOCK = threading.Lock()
 _LED_ANIM_LOCK = threading.Lock()
@@ -34,6 +57,7 @@ _UPDATE_LOCK = threading.Lock()
 _HW_INFO_CACHE = {"key": None, "data": {}}
 _FW_LAST_FAIL_TS = 0.0
 _UPDATE_LAST_FAIL_TS = 0.0
+_LAST_SELF_KYTY_MTIME = 0.0
 
 DEFAULT_SETTINGS = {
     "show_in_header": True,
@@ -480,6 +504,22 @@ def _get_saved_lightbar_state():
 
 def _restore_leds(saved):
     st = _get_saved_lightbar_state()
+    if saved and st["preset"] != "off":
+        restored_any = False
+        for d, old_rgb, old_br in saved:
+            br_str = str(old_br or "").strip()
+            rgb_str = str(old_rgb or "").strip()
+            if br_str.isdigit() and int(br_str) > 0 and rgb_str:
+                try:
+                    with open(os.path.join(d, "multi_intensity"), "w", encoding="utf-8") as f:
+                        f.write(_sanitize_rgb_str(rgb_str))
+                    with open(os.path.join(d, "brightness"), "w", encoding="utf-8") as f:
+                        f.write(br_str)
+                    restored_any = True
+                except OSError:
+                    pass
+        if restored_any:
+            return
     if st["preset"] == "off":
         _apply_lightbar_raw_sync("0 0 0", 0)
     elif st["preset"] == "steam_custom":
@@ -691,6 +731,7 @@ def _get_kyty_speaker_info_sync():
 
 def _set_kyty_speaker_vol_sync(vol):
     """Update speaker_volume (0-200) in KytyPS5-Native controllers/dualsense atomically, preserving file ownership."""
+    global _LAST_SELF_KYTY_MTIME
     home, uid, gid = _get_desktop_user_home()
     ctrl_dir = os.path.join(home, ".config", "KytyPS5-Native", "controllers")
     profile_path = os.path.join(ctrl_dir, "dualsense")
@@ -726,7 +767,9 @@ def _set_kyty_speaker_vol_sync(vol):
             except OSError:
                 pass
         os.replace(tmp_path, profile_path)
-        return {"ok": True, "speaker_vol": v, "mtime": os.path.getmtime(profile_path)}
+        new_mtime = os.path.getmtime(profile_path)
+        _LAST_SELF_KYTY_MTIME = new_mtime
+        return {"ok": True, "speaker_vol": v, "mtime": new_mtime}
     except Exception as e:
         decky.logger.warning(f"VDS Control: kyty profile write error: {e}")
         return {"ok": False, "error": str(e)}
@@ -787,7 +830,7 @@ def _get_latest_sony_fw_sync():
             "https://fwupdater.dl.playstation.net/fwupdater/info/ds/fwinfo.xml",
             headers={"User-Agent": "VDS-Control-Decky/1.4.0"},
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=3, context=_get_ssl_context()) as resp:
             xml_txt = resp.read().decode("utf-8", errors="replace")
         m = re.search(r'version="[^"]*?(\d{4})"', xml_txt)
         if m:
@@ -848,7 +891,7 @@ def _check_plugin_update_sync(force=False):
                 "Accept": "application/vnd.github+json",
             },
         )
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        with urllib.request.urlopen(req, timeout=4, context=_get_ssl_context()) as resp:
             rel = json.loads(resp.read().decode("utf-8", errors="replace"))
         tag = str(rel.get("tag_name", "")).strip()
         latest = tag.lstrip("vV")
@@ -900,7 +943,7 @@ def _install_plugin_update_sync():
             shutil.rmtree(extract_dir, ignore_errors=True)
 
         req = urllib.request.Request(dl_url, headers={"User-Agent": f"VDS-Control-Decky/{PLUGIN_VERSION}"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=20, context=_get_ssl_context()) as resp:
             with open(zip_tmp, "wb") as f:
                 shutil.copyfileobj(resp, f)
 
@@ -1127,64 +1170,211 @@ def _install_or_start_vds_sync():
     return {"ok": False, "error": (r.stderr or r.stdout or "Falha ao iniciar vdsd.service").strip()}
 
 
-def _get_auto_switch_enabled():
+def _read_settings_snapshot():
+    """Lightweight read of current plugin settings merged over DEFAULT_SETTINGS."""
+    merged = dict(DEFAULT_SETTINGS)
     try:
         if os.path.exists(SETTINGS_FILE):
             with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                return bool(json.load(f).get("auto_switch_headphone", True))
+                data = json.load(f)
+            if isinstance(data, dict):
+                for k in DEFAULT_SETTINGS:
+                    if k in data:
+                        merged[k] = data[k]
     except Exception:
         pass
-    return True
+    return merged
 
 
-def _check_vds_headset_present_sync():
-    """Lightweight check via /run/vdsd.sock whether any connected DualSense has a P2 headset plugged in."""
-    if not os.path.exists(VDS_SOCK):
-        return None
-    items = _vds_request({"command": "list"}, timeout=1.0)
-    if items is None:
-        return None
-    connected = [it for it in items if it.get("connected")]
-    if not connected:
+def _ensure_kyty_keep_plugins_sync():
+    """Ensure VDS Control is listed in KytyPS5-Native keep-plugins so it stays active in games."""
+    home, uid, gid = _get_desktop_user_home()
+    cfg_dir = os.path.join(home, ".config", "KytyPS5-Native")
+    installed = (
+        os.path.isdir(cfg_dir)
+        or os.path.exists("/usr/bin/kytyps5-run")
+        or os.path.exists("/usr/lib/kytyps5-native")
+    )
+    if not installed:
         return False
-    return any(bool(it.get("headset", False)) for it in connected)
+    keep_path = os.path.join(cfg_dir, "keep-plugins")
+    try:
+        os.makedirs(cfg_dir, exist_ok=True)
+        lines = []
+        if os.path.exists(keep_path):
+            with open(keep_path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        if any(line.strip() == "VDS Control" for line in lines):
+            return True
+        lines.append("VDS Control")
+        tmp_path = keep_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        if os.getuid() == 0 and uid >= 1000:
+            try:
+                os.chown(cfg_dir, uid, gid)
+                os.chown(tmp_path, uid, gid)
+            except OSError:
+                pass
+        os.replace(tmp_path, keep_path)
+        decky.logger.info("VDS Control: registered in KytyPS5-Native keep-plugins")
+        return True
+    except Exception as e:
+        decky.logger.warning(f"VDS Control: keep-plugins update error: {e}")
+        return False
+
+
+def _poll_vds_and_batteries_sync():
+    """Single lightweight poll for P2 headset status and connected DualSense batteries."""
+    headset_present = None
+    batteries = []
+    seen_macs = set()
+
+    if os.path.exists(VDS_SOCK):
+        items = _vds_request({"command": "list"}, timeout=1.0)
+        if items is not None:
+            connected = [it for it in items if it.get("connected")]
+            headset_present = any(bool(it.get("headset", False)) for it in connected) if connected else False
+            for it in connected:
+                mac = str(it.get("address", "")).lower()
+                if not mac:
+                    continue
+                bat_raw = str(it.get("battery", "")).strip()
+                bat = int(bat_raw) if bat_raw.isdigit() else None
+                charging = bool(it.get("charging", False))
+                batteries.append((mac, bat, charging))
+                seen_macs.add(mac)
+                parts = mac.split(":")
+                if len(parts) == 6:
+                    try:
+                        alt_first = f"{(int(parts[0], 16) ^ 2):02x}"
+                        seen_macs.add(":".join([alt_first] + parts[1:]))
+                    except ValueError:
+                        pass
+
+    sysfs = _read_sysfs_batteries()
+    for mac, info in sysfs.items():
+        if mac in seen_macs:
+            continue
+        batteries.append((mac, info["battery"], info["charging"]))
+        seen_macs.add(mac)
+
+    # Backfill missing battery values from sysfs
+    filled = []
+    for mac, bat, charging in batteries:
+        if bat is None and mac in sysfs:
+            bat = sysfs[mac]["battery"]
+            charging = sysfs[mac]["charging"]
+        filled.append((mac, bat, charging))
+
+    return headset_present, filled
 
 
 class Plugin:
-    _headset_task = None
+    _bg_task = None
 
-    async def _headset_watch_loop(self):
-        """Background watcher: auto-switches PipeWire audio on DualSense P2 plug/unplug even when Steam is closed."""
+    async def _background_watch_loop(self):
+        """Unified background watcher: P2 auto-switch, periodic low-battery LED glow, and Kyty speaker sync (works even when Steam is closed)."""
         last_headset = None
+        low_batt_last_glow = {}
+        last_kyty_mtime = 0.0
+        LOW_BATT_GLOW_INTERVAL = 60.0
+
         while True:
             try:
                 await asyncio.sleep(2.5)
-                if not _get_auto_switch_enabled():
+                cfg = _read_settings_snapshot()
+                auto_switch = bool(cfg.get("auto_switch_headphone", True))
+                low_led_enabled = bool(cfg.get("low_battery_led_flash", True))
+                red_threshold = max(5, min(90, int(cfg.get("red_threshold", 20))))
+                sync_kyty = bool(cfg.get("sync_kyty_speaker", True))
+
+                # 1. P2 headset auto-switch + battery snapshot (single vdsd socket call)
+                headset_present, batteries = await asyncio.to_thread(_poll_vds_and_batteries_sync)
+
+                if not auto_switch:
                     last_headset = None
-                    continue
-                present = await asyncio.to_thread(_check_vds_headset_present_sync)
-                if present is None:
-                    continue
-                if last_headset is None:
-                    last_headset = present
-                    continue
-                if present != last_headset:
-                    last_headset = present
-                    decky.logger.info(f"VDS Control: P2 headset {'plugged in' if present else 'unplugged'} -> auto-switching audio")
-                    await asyncio.to_thread(_set_headphone_default_sync, present)
+                elif headset_present is not None:
+                    if last_headset is None:
+                        last_headset = headset_present
+                    elif headset_present != last_headset:
+                        last_headset = headset_present
+                        decky.logger.info(
+                            f"VDS Control: P2 headset {'plugged in' if headset_present else 'unplugged'} -> auto-switching audio"
+                        )
+                        await asyncio.to_thread(_set_headphone_default_sync, headset_present)
+
+                # 2. Periodic low-battery red breathing glow (every 60s while <= threshold and not charging)
+                now = time.monotonic()
+                if low_led_enabled:
+                    should_glow = None
+                    active_macs = set()
+                    for mac, bat, charging in batteries:
+                        active_macs.add(mac)
+                        if bat is None:
+                            continue
+                        if charging or bat >= red_threshold + 5:
+                            low_batt_last_glow.pop(mac, None)
+                        elif bat <= red_threshold:
+                            last_ts = low_batt_last_glow.get(mac)
+                            if last_ts is None or (now - last_ts) >= LOW_BATT_GLOW_INTERVAL:
+                                low_batt_last_glow[mac] = now
+                                if should_glow is None:
+                                    should_glow = (mac, bat)
+                    for old_mac in list(low_batt_last_glow.keys()):
+                        if old_mac not in active_macs:
+                            low_batt_last_glow.pop(old_mac, None)
+                    if should_glow is not None:
+                        mac, bat = should_glow
+                        decky.logger.info(
+                            f"VDS Control: low-battery glow triggered ({mac}: {bat}% <= {red_threshold}%)"
+                        )
+                        await asyncio.to_thread(_flash_low_battery_led_sync)
+                else:
+                    low_batt_last_glow.clear()
+
+                # 3. Bidirectional KytyPS5-Native DualSense speaker volume sync in background
+                if sync_kyty:
+                    kyty = await asyncio.to_thread(_get_kyty_speaker_info_sync)
+                    if kyty.get("installed"):
+                        mtime = float(kyty.get("mtime") or 0.0)
+                        if (
+                            last_kyty_mtime > 0.0
+                            and mtime > last_kyty_mtime
+                            and mtime > (_LAST_SELF_KYTY_MTIME + 0.05)
+                        ):
+                            mapped_vol = max(0, min(100, int(round(kyty.get("speaker_vol", 100) / 2))))
+                            sink = await asyncio.to_thread(_get_dualsense_sink_info)
+                            if sink and abs(int(sink.get("speaker_vol", 50)) - mapped_vol) >= 2:
+                                decky.logger.info(
+                                    f"VDS Control: syncing Kyty speaker_volume={kyty.get('speaker_vol')} -> PipeWire {mapped_vol}%"
+                                )
+                                await asyncio.to_thread(
+                                    _set_dualsense_volumes_sync,
+                                    mapped_vol,
+                                    int(sink.get("haptics_vol", 90)),
+                                    False,
+                                    False,
+                                )
+                        last_kyty_mtime = mtime
+                    else:
+                        last_kyty_mtime = 0.0
+                else:
+                    last_kyty_mtime = 0.0
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                decky.logger.warning(f"VDS Control: headset watcher error: {e}")
+                decky.logger.warning(f"VDS Control: background watcher error: {e}")
 
     async def _main(self):
         os.makedirs(SETTINGS_DIR, exist_ok=True)
-        self._headset_task = asyncio.create_task(self._headset_watch_loop())
+        await asyncio.to_thread(_ensure_kyty_keep_plugins_sync)
+        self._bg_task = asyncio.create_task(self._background_watch_loop())
         decky.logger.info(f"VDS Control v{PLUGIN_VERSION} initialized")
 
     async def _unload(self):
-        if self._headset_task and not self._headset_task.done():
-            self._headset_task.cancel()
+        if self._bg_task and not self._bg_task.done():
+            self._bg_task.cancel()
         decky.logger.info(f"VDS Control v{PLUGIN_VERSION} unloaded")
 
     async def get_state(self):
