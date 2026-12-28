@@ -32,6 +32,7 @@ const updateControllerVdsApi = callable("update_controller_vds");
 const buzzControllerApi = callable("buzz_controller");
 const testLightbarApi = callable("test_lightbar");
 const setLightbarRawApi = callable("set_lightbar_raw");
+const setKytyLightBrightnessApi = callable("set_kyty_light_brightness");
 const flashLowBatteryLedApi = callable("flash_low_battery_led");
 const testAdaptiveTriggersApi = callable("test_adaptive_triggers");
 const setMicEnabledApi = callable("set_mic_enabled");
@@ -66,6 +67,7 @@ const store = {
     lightbar_rgb: "0 210 185",
     auto_switch_headphone: true,
     sync_kyty_speaker: true,
+    sync_kyty_lightbar: true,
     check_plugin_updates: true,
   },
   steamLedSynced: false,
@@ -345,6 +347,9 @@ function syncFromSteamController() {
     };
     store.emit();
     setSettingsApi(store.settings).catch(() => {});
+    if (steamPct > 0 && store.kyty?.installed && store.settings.sync_kyty_lightbar !== false) {
+      setKytyLightBrightnessApi(Math.max(10, steamPct)).catch(() => {});
+    }
   }
 }
 
@@ -358,12 +363,22 @@ function applyLightbarSynced(preset, brightnessPct) {
       : PRESET_RGB[preset] || PRESET_RGB.cyan;
   const rgbStr = `${rgbArr[0]} ${rgbArr[1]} ${rgbArr[2]}`;
 
+  const syncKytyLight = !!(
+    store.kyty?.installed &&
+    store.settings.sync_kyty_lightbar !== false &&
+    !isOff &&
+    pct > 0
+  );
+
   store.settings = {
     ...store.settings,
     lightbar_color: preset,
     lightbar_brightness: pct,
     lightbar_rgb: isOff ? store.settings.lightbar_rgb || "0 210 185" : rgbStr,
   };
+  if (syncKytyLight && store.kyty) {
+    store.kyty = { ...store.kyty, light_brightness: Math.max(10, Math.min(100, pct)) };
+  }
   lastSteamLedSig = `${pct}|${store.settings.lightbar_rgb}`;
   store.emit();
 
@@ -400,7 +415,10 @@ function applyLightbarSynced(preset, brightnessPct) {
     }
     try {
       await setSettingsApi(store.settings);
-      await setLightbarRawApi(isOff ? "0 0 0" : rgbStr, pct);
+      const ledRes = await setLightbarRawApi(isOff ? "0 0 0" : rgbStr, pct, syncKytyLight);
+      if (ledRes?.kyty?.mtime) {
+        store.lastKytyMtime = ledRes.kyty.mtime;
+      }
     } catch (e) {
       console.error("VDS Control backend LED save error", e);
     }
@@ -1042,7 +1060,10 @@ function Content() {
           null,
           h(DFL.SliderField, {
             label: "Brilho da barra de LED",
-            description: "Sincronizado com as configuracoes da Steam",
+            description:
+              kyty?.installed && settings.sync_kyty_lightbar !== false
+                ? `Sincronizado com Steam e KytyPS5 (${kyty.light_brightness ?? 100}%)`
+                : "Sincronizado com as configuracoes da Steam",
             value: settings.lightbar_brightness ?? 100,
             min: 0,
             max: 100,
@@ -1058,6 +1079,21 @@ function Content() {
                   : settings.lightbar_color || "cyan";
               applyLightbarSynced(preset, v);
             },
+          })
+        ),
+      controllers.length > 0 &&
+        kyty?.installed &&
+        h(
+          DFL.PanelSectionRow,
+          null,
+          h(DFL.ToggleField, {
+            label: "Sincronizar brilho com KytyPS5",
+            description:
+              settings.sync_kyty_lightbar !== false
+                ? `Automatico — KytyPS5 em ${kyty.light_brightness ?? 100}% (min. 10% no Kyty)`
+                : "Desligado — brilho independente do KytyPS5",
+            checked: settings.sync_kyty_lightbar !== false,
+            onChange: (v) => updateSetting("sync_kyty_lightbar", v),
           })
         ),
       controllers.length > 0 &&
@@ -1374,7 +1410,7 @@ function Content() {
         null,
         h(DFL.ToggleField, {
           label: "Avisar atualizacoes do plugin",
-          description: `Versao atual: v${update?.current || "1.5.1"}`,
+          description: `Versao atual: v${update?.current || "1.6.0"}`,
           checked: settings.check_plugin_updates !== false,
           onChange: (v) => updateSetting("check_plugin_updates", v),
         })

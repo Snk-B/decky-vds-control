@@ -26,7 +26,7 @@ UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
 GITHUB_REPO = "Snk-B/decky-vds-control"
-PLUGIN_VERSION = "1.5.1"
+PLUGIN_VERSION = "1.6.0"
 
 _SSL_CONTEXT = None
 
@@ -74,6 +74,7 @@ DEFAULT_SETTINGS = {
     "lightbar_rgb": "0 210 185",       # "R G B" synced with Steam / preset
     "auto_switch_headphone": True,     # Auto-route audio to DualSense P2 when headset plugged in
     "sync_kyty_speaker": True,         # Sync DualSense speaker volume with KytyPS5-Native (if installed)
+    "sync_kyty_lightbar": True,        # Sync DualSense lightbar brightness with KytyPS5-Native (if installed)
     "check_plugin_updates": True,      # Notify & allow 1-click self-update from GitHub Releases
 }
 
@@ -282,7 +283,11 @@ _CHIME_PCM_CACHE = None
 
 
 def _enable_dualsense_internal_speaker():
-    """Send USB HID output report 0x02 to route audio to DualSense internal speaker."""
+    """Send USB HID output report 0x02 to route audio to DualSense internal speaker (headset-safe)."""
+    if os.path.exists(VDS_SOCK):
+        items = _vds_request({"command": "list"}, timeout=0.6)
+        if items and any(it.get("connected") and it.get("headset") for it in items):
+            return
     dev = _find_dualsense_usb_hidraw()
     if not dev:
         return
@@ -291,12 +296,14 @@ def _enable_dualsense_internal_speaker():
         try:
             rep = bytearray(48)
             rep[0] = 0x02
-            # valid_flag1 (byte 2): 0x01=mic_mute_led? No: byte 1 is valid_flag0, byte 2 is valid_flag1
-            # In DualSense USB report 0x02:
-            # byte 2 (valid_flag1): bit 5 (0x20) = allow speaker volume, bit 6 (0x40) = allow audio control (output path)
-            rep[2] = 0x20 | 0x40
+            # DualSense USB Output Report 0x02 (offsets match Linux hid-playstation / KytyPS5-Native):
+            # rep[1] (valid_flag0): 0x20 = speaker_volume valid, 0x80 = audio_flags valid
+            # rep[2] (valid_flag1): 0x80 = audio_flags2 (preamp) valid
+            rep[1] = 0x20 | 0x80
+            rep[2] = 0x80
             rep[6] = 0x64  # speaker volume (0..0x64)
-            rep[8] = 0x20  # audio_flags: 0x20 = internal speaker ON, headphones OFF
+            rep[8] = 0x30  # audio_flags: right channel to internal speaker, headphones muted
+            rep[38] = 0x02 # audio_flags2: speaker preamp +6 dB
             os.write(fd, bytes(rep))
         finally:
             os.close(fd)
@@ -459,7 +466,7 @@ def _sanitize_rgb_str(rgb_str):
     return " ".join(vals)
 
 
-def _apply_lightbar_raw_sync(rgb_str="0 210 185", brightness_pct=100):
+def _apply_lightbar_raw_sync(rgb_str="0 210 185", brightness_pct=100, sync_kyty=False):
     pct = max(0, min(100, int(round(brightness_pct))))
     br = str(int(round(pct * 255 / 100)))
     rgb = _sanitize_rgb_str(rgb_str) if pct > 0 else "0 0 0"
@@ -472,19 +479,24 @@ def _apply_lightbar_raw_sync(rgb_str="0 210 185", brightness_pct=100):
                 f.write(br)
         except OSError:
             pass
-    return {"ok": True, "rgb": rgb, "brightness": pct}
+    kyty_res = None
+    if sync_kyty and pct > 0:
+        installed, _ = _get_kyty_profile_path()
+        if installed:
+            kyty_res = _set_kyty_light_brightness_sync(max(10, pct))
+    return {"ok": True, "rgb": rgb, "brightness": pct, "kyty": kyty_res}
 
 
-def _apply_lightbar_preset_sync(preset_name="cyan", brightness_pct=None):
+def _apply_lightbar_preset_sync(preset_name="cyan", brightness_pct=None, sync_kyty=False):
     saved = _get_saved_lightbar_state()
     if preset_name == "off":
-        return _apply_lightbar_raw_sync("0 0 0", 0)
+        return _apply_lightbar_raw_sync("0 0 0", 0, sync_kyty=False)
     if preset_name == "steam_custom":
         rgb = saved["rgb"]
     else:
         rgb, _ = LIGHTBAR_PRESETS.get(preset_name, LIGHTBAR_PRESETS["cyan"])
     pct = saved["brightness"] if brightness_pct is None else brightness_pct
-    return _apply_lightbar_raw_sync(rgb, pct)
+    return _apply_lightbar_raw_sync(rgb, pct, sync_kyty=sync_kyty)
 
 
 def _get_saved_lightbar_state():
@@ -510,9 +522,13 @@ def _restore_leds(saved):
             br_str = str(old_br or "").strip()
             rgb_str = str(old_rgb or "").strip()
             if br_str.isdigit() and int(br_str) > 0 and rgb_str:
+                clean_rgb = _sanitize_rgb_str(rgb_str)
+                # Ignore "0 0 0" (common when KytyPS5-Native drives the LED via SDL hidraw)
+                if not any(int(x) > 0 for x in clean_rgb.split()):
+                    continue
                 try:
                     with open(os.path.join(d, "multi_intensity"), "w", encoding="utf-8") as f:
-                        f.write(_sanitize_rgb_str(rgb_str))
+                        f.write(clean_rgb)
                     with open(os.path.join(d, "brightness"), "w", encoding="utf-8") as f:
                         f.write(br_str)
                     restored_any = True
@@ -521,12 +537,12 @@ def _restore_leds(saved):
         if restored_any:
             return
     if st["preset"] == "off":
-        _apply_lightbar_raw_sync("0 0 0", 0)
+        _apply_lightbar_raw_sync("0 0 0", 0, sync_kyty=False)
     elif st["preset"] == "steam_custom":
-        _apply_lightbar_raw_sync(st["rgb"], st["brightness"])
+        _apply_lightbar_raw_sync(st["rgb"], st["brightness"], sync_kyty=False)
     else:
         rgb, _ = LIGHTBAR_PRESETS.get(st["preset"], LIGHTBAR_PRESETS["cyan"])
-        _apply_lightbar_raw_sync(rgb, st["brightness"])
+        _apply_lightbar_raw_sync(rgb, st["brightness"], sync_kyty=False)
 
 def _test_lightbar_sync():
     """Smooth breathing glow through PS5 colors (30 FPS fade-in / fade-out)."""
@@ -698,8 +714,8 @@ def _get_desktop_user_home():
     return os.path.expanduser("~"), os.getuid(), os.getgid()
 
 
-def _get_kyty_speaker_info_sync():
-    """Detect KytyPS5-Native installation and read DualSense speaker_volume (0-200)."""
+def _get_kyty_profile_path():
+    """Return (installed, profile_path) for KytyPS5-Native DualSense profile."""
     home, _, _ = _get_desktop_user_home()
     cfg_dir = os.path.join(home, ".config", "KytyPS5-Native")
     installed = (
@@ -707,11 +723,48 @@ def _get_kyty_speaker_info_sync():
         or os.path.exists("/usr/bin/kytyps5-run")
         or os.path.exists("/usr/lib/kytyps5-native")
     )
-    if not installed:
-        return {"installed": False, "speaker_vol": 100, "mtime": 0.0}
+    return installed, os.path.join(cfg_dir, "controllers", "dualsense")
 
-    profile_path = os.path.join(cfg_dir, "controllers", "dualsense")
-    vol = 100
+
+def _get_kyty_profile_mtime():
+    """Lightweight stat-only check of KytyPS5-Native controllers/dualsense mtime (zero file I/O)."""
+    installed, profile_path = _get_kyty_profile_path()
+    if not installed:
+        return False, 0.0
+    try:
+        return True, os.path.getmtime(profile_path) if os.path.exists(profile_path) else 0.0
+    except OSError:
+        return True, 0.0
+
+
+def _is_kyty_game_running():
+    """Pure-Python /proc scan checking if kyty_emulator is currently running."""
+    for entry in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            with open(entry, "r", encoding="utf-8", errors="ignore") as f:
+                if f.read().strip() == "kyty_emulator":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _get_kyty_speaker_info_sync():
+    """Detect KytyPS5-Native and read DualSense speaker_volume (0-200) and light_brightness (10-100)."""
+    installed, profile_path = _get_kyty_profile_path()
+    if not installed:
+        return {
+            "installed": False,
+            "speaker_vol": 100,
+            "light_brightness": 100,
+            "has_light_brightness": False,
+            "mtime": 0.0,
+        }
+
+    global_vol = None
+    title_vol = None
+    global_light = None
+    title_light = None
     mtime = 0.0
     try:
         if os.path.exists(profile_path):
@@ -721,21 +774,44 @@ def _get_kyty_speaker_info_sync():
                     s = line.strip()
                     if not s or s.startswith("#"):
                         continue
-                    m = re.match(r"^(?:[A-Za-z0-9_-]+\.)?speaker_volume\s*=\s*(\d+)", s)
+                    m = re.match(r"^(?:([A-Za-z0-9_-]+)\.)?speaker_volume\s*=\s*(\d+)$", s)
                     if m:
-                        vol = max(0, min(200, int(m.group(1))))
+                        v = max(0, min(200, int(m.group(2))))
+                        if m.group(1) is None:
+                            global_vol = v
+                        elif title_vol is None:
+                            title_vol = v
+                        continue
+                    ml = re.match(r"^(?:([A-Za-z0-9_-]+)\.)?light_brightness\s*=\s*(\d+)$", s)
+                    if ml:
+                        lv = max(10, min(100, int(ml.group(2))))
+                        if ml.group(1) is None:
+                            global_light = lv
+                        elif title_light is None:
+                            title_light = lv
     except Exception as e:
         decky.logger.warning(f"VDS Control: kyty profile read error: {e}")
-    return {"installed": True, "speaker_vol": vol, "mtime": mtime}
+
+    vol = global_vol if global_vol is not None else (title_vol if title_vol is not None else 100)
+    has_light = (global_light is not None) or (title_light is not None)
+    light_br = global_light if global_light is not None else (title_light if title_light is not None else 100)
+    return {
+        "installed": True,
+        "speaker_vol": vol,
+        "light_brightness": light_br,
+        "has_light_brightness": has_light,
+        "mtime": mtime,
+    }
 
 
-def _set_kyty_speaker_vol_sync(vol):
-    """Update speaker_volume (0-200) in KytyPS5-Native controllers/dualsense atomically, preserving file ownership."""
+def _set_kyty_profile_key_sync(key_name, val, min_v, max_v):
+    """Atomically update global and per-title <key_name> entries in KytyPS5-Native controllers/dualsense."""
     global _LAST_SELF_KYTY_MTIME
     home, uid, gid = _get_desktop_user_home()
     ctrl_dir = os.path.join(home, ".config", "KytyPS5-Native", "controllers")
     profile_path = os.path.join(ctrl_dir, "dualsense")
-    v = max(0, min(200, int(round(vol))))
+    v = max(min_v, min(max_v, int(round(val))))
+    pat = re.compile(rf"^(?:[A-Za-z0-9_-]+\.)?{re.escape(key_name)}\s*=")
     try:
         os.makedirs(ctrl_dir, exist_ok=True)
         lines = []
@@ -746,7 +822,7 @@ def _set_kyty_speaker_vol_sync(vol):
         new_lines = []
         for line in lines:
             s = line.strip()
-            if s and not s.startswith("#") and re.match(r"^(?:[A-Za-z0-9_-]+\.)?speaker_volume\s*=", s):
+            if s and not s.startswith("#") and pat.match(s):
                 key = s.split("=", 1)[0].strip()
                 new_lines.append(f"{key}={v}")
                 updated = True
@@ -755,7 +831,7 @@ def _set_kyty_speaker_vol_sync(vol):
         if not updated:
             if not new_lines:
                 new_lines.append("# KytyPS5-Native controller profile for DualSense controllers")
-            new_lines.append(f"speaker_volume={v}")
+            new_lines.append(f"{key_name}={v}")
 
         tmp_path = profile_path + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -769,10 +845,45 @@ def _set_kyty_speaker_vol_sync(vol):
         os.replace(tmp_path, profile_path)
         new_mtime = os.path.getmtime(profile_path)
         _LAST_SELF_KYTY_MTIME = new_mtime
-        return {"ok": True, "speaker_vol": v, "mtime": new_mtime}
+        return {"ok": True, key_name: v, "mtime": new_mtime}
     except Exception as e:
-        decky.logger.warning(f"VDS Control: kyty profile write error: {e}")
+        decky.logger.warning(f"VDS Control: kyty profile write error ({key_name}): {e}")
         return {"ok": False, "error": str(e)}
+
+
+def _set_kyty_speaker_vol_sync(vol):
+    """Update speaker_volume (0-200) in KytyPS5-Native controllers/dualsense atomically."""
+    return _set_kyty_profile_key_sync("speaker_volume", vol, 0, 200)
+
+
+def _set_kyty_light_brightness_sync(pct):
+    """Update light_brightness (10-100) in KytyPS5-Native controllers/dualsense atomically."""
+    return _set_kyty_profile_key_sync("light_brightness", max(10, min(100, int(round(pct)))), 10, 100)
+
+
+def _update_saved_lightbar_brightness_sync(pct):
+    """Persist lightbar_brightness into settings.json atomically under _SETTINGS_LOCK."""
+    v = max(0, min(100, int(round(pct))))
+    with _SETTINGS_LOCK:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        merged = dict(DEFAULT_SETTINGS)
+        if os.path.exists(SETTINGS_FILE):
+            try:
+                with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                    existing = json.load(f)
+                for k in DEFAULT_SETTINGS:
+                    if k in existing:
+                        merged[k] = existing[k]
+            except Exception:
+                pass
+        merged["lightbar_brightness"] = v
+        if v > 0 and merged.get("lightbar_color") == "off":
+            merged["lightbar_color"] = "cyan"
+        tmp_path = SETTINGS_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(merged, f, indent=2)
+        os.replace(tmp_path, SETTINGS_FILE)
+        return merged
 
 
 def _set_dualsense_volumes_sync(speaker_vol, haptics_vol, play_chime=False, sync_kyty=False):
@@ -1274,10 +1385,11 @@ class Plugin:
     _bg_task = None
 
     async def _background_watch_loop(self):
-        """Unified background watcher: P2 auto-switch, periodic low-battery LED glow, and Kyty speaker sync (works even when Steam is closed)."""
+        """Unified background watcher: P2 auto-switch, periodic low-battery LED glow, Kyty exit LED restore, and Kyty speaker/lightbar sync (works even when Steam is closed)."""
         last_headset = None
         low_batt_last_glow = {}
         last_kyty_mtime = 0.0
+        was_kyty_running = False
         LOW_BATT_GLOW_INTERVAL = 60.0
 
         while True:
@@ -1288,6 +1400,7 @@ class Plugin:
                 low_led_enabled = bool(cfg.get("low_battery_led_flash", True))
                 red_threshold = max(5, min(90, int(cfg.get("red_threshold", 20))))
                 sync_kyty = bool(cfg.get("sync_kyty_speaker", True))
+                sync_kyty_light = bool(cfg.get("sync_kyty_lightbar", True))
 
                 # 1. P2 headset auto-switch + battery snapshot (single vdsd socket call)
                 headset_present, batteries = await asyncio.to_thread(_poll_vds_and_batteries_sync)
@@ -1304,7 +1417,16 @@ class Plugin:
                         )
                         await asyncio.to_thread(_set_headphone_default_sync, headset_present)
 
-                # 2. Periodic low-battery red breathing glow (every 60s while <= threshold and not charging)
+                # 2. Restore saved DualSense lightbar when KytyPS5-Native exits (Kyty sets LED to 0 0 0 on exit)
+                kyty_running = await asyncio.to_thread(_is_kyty_game_running)
+                if was_kyty_running and not kyty_running:
+                    decky.logger.info("VDS Control: KytyPS5-Native exited -> restoring saved lightbar")
+                    await asyncio.sleep(1.0)
+                    st = _get_saved_lightbar_state()
+                    await asyncio.to_thread(_apply_lightbar_preset_sync, st["preset"], st["brightness"], False)
+                was_kyty_running = kyty_running
+
+                # 3. Periodic low-battery red breathing glow (every 60s while <= threshold and not charging)
                 now = time.monotonic()
                 if low_led_enabled:
                     should_glow = None
@@ -1333,16 +1455,16 @@ class Plugin:
                 else:
                     low_batt_last_glow.clear()
 
-                # 3. Bidirectional KytyPS5-Native DualSense speaker volume sync in background
-                if sync_kyty:
-                    kyty = await asyncio.to_thread(_get_kyty_speaker_info_sync)
-                    if kyty.get("installed"):
-                        mtime = float(kyty.get("mtime") or 0.0)
-                        if (
-                            last_kyty_mtime > 0.0
-                            and mtime > last_kyty_mtime
-                            and mtime > (_LAST_SELF_KYTY_MTIME + 0.05)
-                        ):
+                # 4. Bidirectional KytyPS5-Native DualSense speaker & light_brightness sync (mtime-gated, zero I/O when unchanged)
+                if sync_kyty or sync_kyty_light:
+                    installed, mtime = await asyncio.to_thread(_get_kyty_profile_mtime)
+                    if not installed:
+                        last_kyty_mtime = 0.0
+                    elif last_kyty_mtime == 0.0:
+                        last_kyty_mtime = mtime
+                    elif mtime > last_kyty_mtime and mtime > (_LAST_SELF_KYTY_MTIME + 0.05):
+                        kyty = await asyncio.to_thread(_get_kyty_speaker_info_sync)
+                        if sync_kyty:
                             mapped_vol = max(0, min(100, int(round(kyty.get("speaker_vol", 100) / 2))))
                             sink = await asyncio.to_thread(_get_dualsense_sink_info)
                             if sink and abs(int(sink.get("speaker_vol", 50)) - mapped_vol) >= 2:
@@ -1356,9 +1478,20 @@ class Plugin:
                                     False,
                                     False,
                                 )
+                        if sync_kyty_light and kyty.get("has_light_brightness"):
+                            k_br = int(kyty.get("light_brightness", 100))
+                            if abs(int(cfg.get("lightbar_brightness", 100)) - k_br) >= 1:
+                                decky.logger.info(
+                                    f"VDS Control: syncing Kyty light_brightness={k_br}% -> VDS Control"
+                                )
+                                await asyncio.to_thread(_update_saved_lightbar_brightness_sync, k_br)
+                                target_preset = cfg.get("lightbar_color", "cyan")
+                                if target_preset == "off":
+                                    target_preset = "cyan"
+                                await asyncio.to_thread(_apply_lightbar_preset_sync, target_preset, k_br, False)
                         last_kyty_mtime = mtime
-                    else:
-                        last_kyty_mtime = 0.0
+                    elif mtime != last_kyty_mtime:
+                        last_kyty_mtime = mtime
                 else:
                     last_kyty_mtime = 0.0
             except asyncio.CancelledError:
@@ -1401,11 +1534,14 @@ class Plugin:
     async def buzz_controller(self, address):
         return await asyncio.to_thread(_buzz_sync, address)
 
-    async def set_lightbar_color(self, preset, brightness_pct=None):
-        return await asyncio.to_thread(_apply_lightbar_preset_sync, preset, brightness_pct)
+    async def set_lightbar_color(self, preset, brightness_pct=None, sync_kyty=False):
+        return await asyncio.to_thread(_apply_lightbar_preset_sync, preset, brightness_pct, sync_kyty)
 
-    async def set_lightbar_raw(self, rgb_str, brightness_pct):
-        return await asyncio.to_thread(_apply_lightbar_raw_sync, rgb_str, brightness_pct)
+    async def set_lightbar_raw(self, rgb_str, brightness_pct, sync_kyty=False):
+        return await asyncio.to_thread(_apply_lightbar_raw_sync, rgb_str, brightness_pct, sync_kyty)
+
+    async def set_kyty_light_brightness(self, pct):
+        return await asyncio.to_thread(_set_kyty_light_brightness_sync, pct)
 
     async def test_lightbar(self):
         return await asyncio.to_thread(_test_lightbar_sync)
