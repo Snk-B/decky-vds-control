@@ -5,7 +5,7 @@ A **Decky Loader** plugin for Steam Game Mode (CachyOS / SteamOS / AMD BC-250) t
 ## Features
 
 - **Native-style Steam Top Bar Battery Indicator:**
-  - Displays a DualSense icon, battery level bar, and percentage directly in the Steam Game Mode header (supports multiple DualSense controllers simultaneously).
+  - Displays a DualSense icon, battery level bar, percentage, and a dynamic 3.5 mm **headset icon** (to the left of the controller icon when plugged in) directly in the Steam Game Mode header, updating in ~1.5–2 s via lightweight push/in-memory telemetry (supports multiple DualSense controllers simultaneously).
   - **Customizable color themes:** *Traffic Light* (green / yellow / red with user-defined `%` thresholds) or *Official Steam* (clean white).
   - **Configurable position:** before the notification bell, before the network icon, or next to the clock.
   - **Low-battery alerts:** Steam toast notification + periodic smooth red breathing glow on the DualSense lightbar (repeats every 60s while `<= threshold` and discharging, running in the background even when Steam is closed during KytyPS5-Native games).

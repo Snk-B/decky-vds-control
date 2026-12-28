@@ -26,7 +26,7 @@ UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
 GITHUB_REPO = "Snk-B/decky-vds-control"
-PLUGIN_VERSION = "1.6.0"
+PLUGIN_VERSION = "1.6.1"
 
 _SSL_CONTEXT = None
 
@@ -58,6 +58,7 @@ _HW_INFO_CACHE = {"key": None, "data": {}}
 _FW_LAST_FAIL_TS = 0.0
 _UPDATE_LAST_FAIL_TS = 0.0
 _LAST_SELF_KYTY_MTIME = 0.0
+_FAST_HEADER_CACHE = []
 
 DEFAULT_SETTINGS = {
     "show_in_header": True,
@@ -1339,6 +1340,7 @@ def _poll_vds_and_batteries_sync():
     """Single lightweight poll for P2 headset status and connected DualSense batteries."""
     headset_present = None
     batteries = []
+    headset_by_mac = {}
     seen_macs = set()
 
     if os.path.exists(VDS_SOCK):
@@ -1353,6 +1355,7 @@ def _poll_vds_and_batteries_sync():
                 bat_raw = str(it.get("battery", "")).strip()
                 bat = int(bat_raw) if bat_raw.isdigit() else None
                 charging = bool(it.get("charging", False))
+                headset_by_mac[mac] = bool(it.get("headset", False))
                 batteries.append((mac, bat, charging))
                 seen_macs.add(mac)
                 parts = mac.split(":")
@@ -1372,21 +1375,30 @@ def _poll_vds_and_batteries_sync():
 
     # Backfill missing battery values from sysfs
     filled = []
+    fast_controllers = []
     for mac, bat, charging in batteries:
         if bat is None and mac in sysfs:
             bat = sysfs[mac]["battery"]
             charging = sysfs[mac]["charging"]
         filled.append((mac, bat, charging))
+        fast_controllers.append({
+            "address": mac,
+            "battery": bat,
+            "charging": charging,
+            "headset": headset_by_mac.get(mac, False),
+        })
 
-    return headset_present, filled
+    return headset_present, filled, fast_controllers
 
 
 class Plugin:
     _bg_task = None
 
     async def _background_watch_loop(self):
-        """Unified background watcher: P2 auto-switch, periodic low-battery LED glow, Kyty exit LED restore, and Kyty speaker/lightbar sync (works even when Steam is closed)."""
+        """Unified background watcher: P2 auto-switch, fast header telemetry push, periodic low-battery LED glow, Kyty exit LED restore, and Kyty speaker/lightbar sync (works even when Steam is closed)."""
+        global _FAST_HEADER_CACHE
         last_headset = None
+        last_fast_sig = None
         low_batt_last_glow = {}
         last_kyty_mtime = 0.0
         was_kyty_running = False
@@ -1394,7 +1406,7 @@ class Plugin:
 
         while True:
             try:
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(1.5)
                 cfg = _read_settings_snapshot()
                 auto_switch = bool(cfg.get("auto_switch_headphone", True))
                 low_led_enabled = bool(cfg.get("low_battery_led_flash", True))
@@ -1402,8 +1414,19 @@ class Plugin:
                 sync_kyty = bool(cfg.get("sync_kyty_speaker", True))
                 sync_kyty_light = bool(cfg.get("sync_kyty_lightbar", True))
 
-                # 1. P2 headset auto-switch + battery snapshot (single vdsd socket call)
-                headset_present, batteries = await asyncio.to_thread(_poll_vds_and_batteries_sync)
+                # 1. P2 headset auto-switch + battery/headset snapshot (single vdsd socket call)
+                headset_present, batteries, fast_controllers = await asyncio.to_thread(_poll_vds_and_batteries_sync)
+                _FAST_HEADER_CACHE = fast_controllers
+                fast_sig = tuple(
+                    (c["address"], c["battery"], c["charging"], c["headset"])
+                    for c in fast_controllers
+                )
+                if last_fast_sig is not None and fast_sig != last_fast_sig:
+                    try:
+                        await decky.emit("vds_fast_state", fast_controllers)
+                    except Exception:
+                        pass
+                last_fast_sig = fast_sig
 
                 if not auto_switch:
                     last_headset = None
@@ -1512,6 +1535,9 @@ class Plugin:
 
     async def get_state(self):
         return await asyncio.to_thread(_query_state_sync)
+
+    async def get_fast_state(self):
+        return list(_FAST_HEADER_CACHE)
 
     async def check_plugin_update(self):
         return await asyncio.to_thread(_check_plugin_update_sync, True)

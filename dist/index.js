@@ -23,6 +23,7 @@ const h = React.createElement;
 const DFL = window.DFL;
 
 const getStateApi = callable("get_state");
+const getFastStateApi = callable("get_fast_state");
 const getSettingsApi = callable("get_settings");
 const setSettingsApi = callable("set_settings");
 const setAudioVolumesApi = callable("set_audio_volumes");
@@ -189,6 +190,48 @@ async function refreshState() {
     }
   } catch (e) {
     console.error("VDS Control refreshState error", e);
+  }
+}
+
+function applyFastState(list) {
+  if (!Array.isArray(list)) return;
+  if (list.length === 0) {
+    if (store.controllers.length > 0) {
+      store.controllers = [];
+      store.emit();
+    }
+    return;
+  }
+  if (list.length !== store.controllers.length) {
+    refreshState();
+    return;
+  }
+  const byMac = new Map(store.controllers.map((c) => [c.address, c]));
+  let changed = false;
+  const next = [];
+  for (const item of list) {
+    const existing = byMac.get(item.address);
+    if (!existing) {
+      refreshState();
+      return;
+    }
+    const nextBat = item.battery;
+    const nextChg = !!item.charging;
+    const nextHs = !!item.headset;
+    if (
+      existing.battery !== nextBat ||
+      !!existing.charging !== nextChg ||
+      !!existing.headset !== nextHs
+    ) {
+      changed = true;
+      next.push({ ...existing, battery: nextBat, charging: nextChg, headset: nextHs });
+    } else {
+      next.push(existing);
+    }
+  }
+  if (changed) {
+    store.controllers = next;
+    store.emit();
   }
 }
 
@@ -512,6 +555,13 @@ function buildHeaderInnerHTML(controllers, settings) {
       const color = getBatteryColor(bat, c.charging, settings);
       const textColor = "rgba(255,255,255,0.92)";
       const fillW = bat === null ? 0 : Math.round((bat / 100) * 14);
+      const headsetSvg = c.headset
+        ? `<svg width="16" height="14" viewBox="0 0 24 21" fill="none" style="display:block;opacity:0.92;flex-shrink:0;margin-right:4px">
+        <path d="M4 13.5V11C4 6.58 7.58 3 12 3C16.42 3 20 6.58 20 11V13.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+        <rect x="2.5" y="12" width="4.2" height="7" rx="2" fill="currentColor"/>
+        <rect x="17.3" y="12" width="4.2" height="7" rx="2" fill="currentColor"/>
+      </svg>`
+        : "";
       const padSvg = `<svg width="22" height="14" viewBox="1.5 7.2 21 12.8" fill="none" style="display:block;opacity:0.92;flex-shrink:0">
         <path d="M6.5 8.5C4.5 8.5 3.3 10.2 2.7 13.4C2.1 16.5 2.7 18.5 4.3 18.8C5.4 19 6.3 18 7.3 16.6C7.9 15.8 8.6 15.5 9.6 15.5H14.4C15.4 15.5 16.1 15.8 16.7 16.6C17.7 18 18.6 19 19.7 18.8C21.3 18.5 21.9 16.5 21.3 13.4C20.7 10.2 19.5 8.5 17.5 8.5H6.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
         <circle cx="8" cy="12" r="1.1" fill="currentColor"/>
@@ -530,7 +580,7 @@ function buildHeaderInnerHTML(controllers, settings) {
         settings.show_percentage && bat !== null
           ? `<span style="font-size:13px;font-weight:500;line-height:1;color:${textColor};font-variant-numeric:tabular-nums">${bat}%</span>`
           : "";
-      return `<span style="display:inline-flex;align-items:center;gap:4px;color:rgba(255,255,255,0.90)">${padSvg}${batSvg}${pctText}</span>`;
+      return `<span style="display:inline-flex;align-items:center;gap:4px;color:rgba(255,255,255,0.90)">${headsetSvg}${padSvg}${batSvg}${pctText}</span>`;
     })
     .join(`<span style="width:8px;display:inline-block"></span>`);
 }
@@ -1410,7 +1460,7 @@ function Content() {
         null,
         h(DFL.ToggleField, {
           label: "Avisar atualizacoes do plugin",
-          description: `Versao atual: v${update?.current || "1.6.0"}`,
+          description: `Versao atual: v${update?.current || "1.6.1"}`,
           checked: settings.check_plugin_updates !== false,
           onChange: (v) => updateSetting("check_plugin_updates", v),
         })
@@ -1434,7 +1484,19 @@ const index = definePlugin(() => {
   loadSettings().then(() => {
     refreshState().then(() => syncHeaderDom());
   });
+  let removeFastListener = null;
+  try {
+    if (typeof api.addEventListener === "function") {
+      removeFastListener = api.addEventListener("vds_fast_state", applyFastState);
+    }
+  } catch {}
   const timer = setInterval(refreshState, 15000);
+  const fastTimer = setInterval(async () => {
+    try {
+      const fast = await getFastStateApi();
+      applyFastState(fast);
+    } catch {}
+  }, 2000);
   routerHook.addGlobalComponent("VdsBatteryGlobal", () => h(VdsBatteryGlobal));
 
   return {
@@ -1444,6 +1506,11 @@ const index = definePlugin(() => {
     icon: h(BatteryIconReact, { size: 18 }),
     onDismount() {
       clearInterval(timer);
+      clearInterval(fastTimer);
+      try {
+        if (typeof removeFastListener === "function") removeFastListener();
+        else if (typeof api.removeEventListener === "function") api.removeEventListener("vds_fast_state", applyFastState);
+      } catch {}
       if (audioDebounceTimer) clearTimeout(audioDebounceTimer);
       if (kytyVolDebounceTimer) clearTimeout(kytyVolDebounceTimer);
       if (vdsDebounceTimer) clearTimeout(vdsDebounceTimer);
