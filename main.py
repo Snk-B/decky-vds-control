@@ -6,6 +6,7 @@ import math
 import os
 import pwd
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -26,7 +27,10 @@ UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
 GITHUB_REPO = "Snk-B/decky-vds-control"
-PLUGIN_VERSION = "1.6.1"
+PLUGIN_VERSION = "1.7.0"
+
+_HID_POWER_CACHE = {"ts": 0.0, "data": {}}
+_HID_POWER_TTL = 10.0
 
 _SSL_CONTEXT = None
 
@@ -197,20 +201,236 @@ def _read_text(path):
         return ""
 
 
+def _mac_variants(mac):
+    m = str(mac or "").strip().lower()
+    if not m:
+        return ()
+    parts = m.split(":")
+    if len(parts) == 6:
+        try:
+            alt_first = f"{(int(parts[0], 16) ^ 2):02x}"
+            return (m, ":".join([alt_first] + parts[1:]))
+        except ValueError:
+            pass
+    return (m,)
+
+
+def _lookup_by_mac(mapping, mac):
+    if not mapping:
+        return None
+    for key in _mac_variants(mac):
+        if key in mapping:
+            return mapping[key]
+    return None
+
+
+def _parse_dualsense_hid_power(status0, status1=None, raw_b32=None):
+    """Decode DualSense input report status[0] following Linux hid-playstation.c."""
+    s0 = int(status0) & 0xFF
+    level_nibble = s0 & 0x0F
+    state_nibble = (s0 >> 4) & 0x0F
+    pct = min(level_nibble * 10 + 5, 100)
+
+    if state_nibble == 0x0:
+        power_state = "discharging"
+        battery = pct
+        charging = False
+    elif state_nibble == 0x1:
+        power_state = "charging"
+        battery = pct
+        charging = True
+    elif state_nibble == 0x2:
+        power_state = "full"
+        battery = 100
+        charging = True
+    elif state_nibble == 0xA:
+        power_state = "voltage_or_temp_fault"
+        battery = None
+        charging = False
+    elif state_nibble == 0xB:
+        power_state = "temp_error"
+        battery = None
+        charging = False
+    elif state_nibble == 0xF:
+        power_state = "charging_error"
+        battery = None
+        charging = False
+    else:
+        power_state = "unknown"
+        battery = None
+        charging = False
+
+    s1 = (int(status1) & 0xFF) if status1 is not None else None
+    hid_diag = f"0x{s0:02x} / 0x{s1:02x}" if s1 is not None else f"0x{s0:02x}"
+    return {
+        "battery": battery,
+        "charging": charging,
+        "power_state": power_state,
+        "level_raw": level_nibble,
+        "status0": s0,
+        "status1": s1,
+        "raw_b32": (int(raw_b32) & 0xFF) if raw_b32 is not None else None,
+        "hid_diag": hid_diag,
+    }
+
+
+def _read_dualsense_hid_power(force=False):
+    """Non-blocking read of DualSense HID input report 0x01 (USB) or 0x31 (BT) for exact power state."""
+    now = time.monotonic()
+    if not force and _HID_POWER_CACHE["data"] and (now - _HID_POWER_CACHE["ts"]) < _HID_POWER_TTL:
+        return _HID_POWER_CACHE["data"]
+
+    candidates = []
+    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        uevent = _read_text(os.path.join(h, "device", "uevent"))
+        upper = uevent.upper()
+        if "054C" not in upper or ("0CE6" not in upper and "0DF2" not in upper):
+            continue
+        uniq = ""
+        for line in uevent.splitlines():
+            if line.startswith("HID_UNIQ="):
+                uniq = line.split("=", 1)[1].strip().lower()
+                break
+        real = os.path.realpath(os.path.join(h, "device"))
+        is_usb = ("vhci_hcd" in real) or ("/usb" in real)
+        candidates.append((0 if is_usb else 1, os.path.basename(h), uniq))
+
+    candidates.sort()
+    found = {}
+    seen_macs = set()
+    unique_pads = 0
+
+    for _, name, uniq in candidates:
+        if uniq and uniq in seen_macs:
+            continue
+        dev = "/dev/" + name
+        parsed = None
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                deadline = time.monotonic() + 0.04
+                for _ in range(3):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    r, _, _ = select.select([fd], [], [], min(0.03, rem))
+                    if not r:
+                        break
+                    data = os.read(fd, 128)
+                    if not data:
+                        break
+                    if data[0] == 0x01 and len(data) >= 56:
+                        parsed = _parse_dualsense_hid_power(data[53], data[54], data[32])
+                        break
+                    if data[0] == 0x31 and len(data) >= 57:
+                        parsed = _parse_dualsense_hid_power(data[54], data[55], data[33])
+                        break
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+
+        if parsed is None:
+            continue
+        unique_pads += 1
+        if uniq:
+            for key in _mac_variants(uniq):
+                found[key] = parsed
+                seen_macs.add(key)
+        if "_default" not in found:
+            found["_default"] = parsed
+
+    if unique_pads > 1:
+        found.pop("_default", None)
+
+    _HID_POWER_CACHE["ts"] = time.monotonic()
+    _HID_POWER_CACHE["data"] = found
+    return found
+
+
 def _read_sysfs_batteries():
     found = {}
     for d in sorted(glob.glob("/sys/class/power_supply/ps-controller-battery-*")):
         mac = os.path.basename(d).replace("ps-controller-battery-", "").lower()
         cap_raw = _read_text(os.path.join(d, "capacity"))
         status = _read_text(os.path.join(d, "status"))
-        if not cap_raw.isdigit():
-            continue
+        cap = int(cap_raw) if cap_raw.isdigit() else None
+        st = status.strip().lower()
+        if st == "discharging":
+            power_state = "discharging"
+            charging = False
+            battery = cap if (cap is not None and cap > 0) else None
+        elif st == "charging":
+            power_state = "charging"
+            charging = True
+            battery = cap if (cap is not None and cap > 0) else None
+        elif st == "full":
+            power_state = "full"
+            charging = True
+            battery = 100
+        elif st == "not charging":
+            power_state = "charge_paused"
+            charging = False
+            battery = cap if (cap is not None and cap > 0) else None
+        else:
+            power_state = "unknown"
+            charging = False
+            battery = cap if (cap is not None and cap > 0) else None
         found[mac] = {
-            "battery": int(cap_raw),
-            "charging": status.lower() == "charging",
+            "battery": battery,
+            "charging": charging,
             "status": status,
+            "power_state": power_state,
         }
     return found
+
+
+def _resolve_controller_power(mac, vds_item, sysfs, hid_power, single_pad=False):
+    """Resolve DualSense power state with priority: HID Report 0x01/0x31 > vdsd > hardened sysfs."""
+    hid = _lookup_by_mac(hid_power, mac)
+    if hid is None and single_pad and hid_power:
+        hid = hid_power.get("_default")
+    if hid is not None:
+        return {
+            "battery": hid["battery"],
+            "charging": hid["charging"],
+            "power_state": hid["power_state"],
+            "hid_diag": hid["hid_diag"],
+        }
+
+    sf = _lookup_by_mac(sysfs, mac)
+    if vds_item is not None:
+        bat_raw = str(vds_item.get("battery", "")).strip()
+        if bat_raw.isdigit() and int(bat_raw) > 0:
+            bat = int(bat_raw)
+            chg = bool(vds_item.get("charging", False))
+            if chg and bat >= 100 and sf and sf.get("power_state") == "full":
+                ps = "full"
+            elif chg:
+                ps = "charging"
+            else:
+                ps = "discharging"
+            return {
+                "battery": bat,
+                "charging": chg,
+                "power_state": ps,
+                "hid_diag": "",
+            }
+
+    if sf is not None:
+        return {
+            "battery": sf["battery"],
+            "charging": sf["charging"],
+            "power_state": sf["power_state"],
+            "hid_diag": "",
+        }
+
+    return {
+        "battery": None,
+        "charging": False,
+        "power_state": "unknown",
+        "hid_diag": "",
+    }
 
 
 def _get_dualsense_sink_info():
@@ -1114,22 +1334,18 @@ def _query_state_sync():
     unregistered = []
     seen_macs = set()
     sysfs = _read_sysfs_batteries()
+    hid_power = _read_dualsense_hid_power(force=True)
     audio = _get_dualsense_sink_info()
     latest_fw = _get_latest_sony_fw_sync()
     hw_info = _detect_dualsense_hw_info()
 
     if vds_running:
         items = _vds_request({"command": "list"}) or []
-        for item in items:
-            if not item.get("connected"):
-                continue
+        connected_items = [it for it in items if it.get("connected")]
+        single_vds = len(connected_items) == 1
+        for item in connected_items:
             mac = str(item.get("address", "")).lower()
-            bat_raw = str(item.get("battery", "")).strip()
-            charging = bool(item.get("charging", False))
-            bat = int(bat_raw) if bat_raw.isdigit() else None
-            if bat is None and mac in sysfs:
-                bat = sysfs[mac]["battery"]
-                charging = sysfs[mac]["charging"]
+            pwr = _resolve_controller_power(mac, item, sysfs, hid_power, single_pad=single_vds)
             fw = str(item.get("firmware", "")).strip()
             fw_update = False
             if fw.isdigit() and latest_fw.isdigit():
@@ -1140,8 +1356,10 @@ def _query_state_sync():
                 "name": hw.get("model") or "DualSense",
                 "hw_rev": hw.get("hw_rev", ""),
                 "path": item.get("path", ""),
-                "battery": bat,
-                "charging": charging,
+                "battery": pwr["battery"],
+                "charging": pwr["charging"],
+                "power_state": pwr["power_state"],
+                "hid_diag": pwr["hid_diag"],
                 "firmware": fw,
                 "latest_firmware": latest_fw,
                 "firmware_update": fw_update,
@@ -1153,14 +1371,8 @@ def _query_state_sync():
                 "pad_click": str(item.get("pad_click", "strong") or "strong"),
                 "source": "vds",
             })
-            seen_macs.add(mac)
-            parts = mac.split(":")
-            if len(parts) == 6:
-                try:
-                    alt_first = f"{(int(parts[0], 16) ^ 2):02x}"
-                    seen_macs.add(":".join([alt_first] + parts[1:]))
-                except ValueError:
-                    pass
+            for key in _mac_variants(mac):
+                seen_macs.add(key)
 
         targets = _vds_request({"command": "list-targets"}) or []
         for t in targets:
@@ -1170,17 +1382,20 @@ def _query_state_sync():
                     "name": str(t.get("name", "DualSense")),
                 })
 
-    for mac, info in sysfs.items():
-        if mac in seen_macs:
-            continue
+    remaining_sysfs = [mac for mac in sysfs if mac not in seen_macs]
+    single_sysfs = len(remaining_sysfs) == 1 and not controllers
+    for mac in remaining_sysfs:
+        pwr = _resolve_controller_power(mac, None, sysfs, hid_power, single_pad=single_sysfs)
         hw = hw_info.get(mac) or hw_info.get("_default") or {}
         controllers.append({
             "address": mac,
             "name": hw.get("model") or "DualSense",
             "hw_rev": hw.get("hw_rev", ""),
             "path": "",
-            "battery": info["battery"],
-            "charging": info["charging"],
+            "battery": pwr["battery"],
+            "charging": pwr["charging"],
+            "power_state": pwr["power_state"],
+            "hid_diag": pwr["hid_diag"],
             "firmware": "",
             "latest_firmware": latest_fw,
             "firmware_update": False,
@@ -1192,7 +1407,8 @@ def _query_state_sync():
             "pad_click": "strong",
             "source": "sysfs",
         })
-        seen_macs.add(mac)
+        for key in _mac_variants(mac):
+            seen_macs.add(key)
 
     return {
         "vds_installed": vds_installed,
@@ -1337,58 +1553,67 @@ def _ensure_kyty_keep_plugins_sync():
 
 
 def _poll_vds_and_batteries_sync():
-    """Single lightweight poll for P2 headset status and connected DualSense batteries."""
+    """Single lightweight poll for P2 headset status and connected DualSense power state."""
     headset_present = None
     batteries = []
-    headset_by_mac = {}
+    fast_controllers = []
     seen_macs = set()
+    connected = []
 
     if os.path.exists(VDS_SOCK):
         items = _vds_request({"command": "list"}, timeout=1.0)
         if items is not None:
             connected = [it for it in items if it.get("connected")]
             headset_present = any(bool(it.get("headset", False)) for it in connected) if connected else False
-            for it in connected:
-                mac = str(it.get("address", "")).lower()
-                if not mac:
-                    continue
-                bat_raw = str(it.get("battery", "")).strip()
-                bat = int(bat_raw) if bat_raw.isdigit() else None
-                charging = bool(it.get("charging", False))
-                headset_by_mac[mac] = bool(it.get("headset", False))
-                batteries.append((mac, bat, charging))
-                seen_macs.add(mac)
-                parts = mac.split(":")
-                if len(parts) == 6:
-                    try:
-                        alt_first = f"{(int(parts[0], 16) ^ 2):02x}"
-                        seen_macs.add(":".join([alt_first] + parts[1:]))
-                    except ValueError:
-                        pass
 
     sysfs = _read_sysfs_batteries()
-    for mac, info in sysfs.items():
-        if mac in seen_macs:
-            continue
-        batteries.append((mac, info["battery"], info["charging"]))
-        seen_macs.add(mac)
+    hid_power = {}
+    if connected or sysfs:
+        need_hid = any(
+            not (str(it.get("battery", "")).strip().isdigit() and int(str(it.get("battery", "")).strip()) > 0)
+            for it in connected
+        ) or any(
+            info.get("power_state") in ("charge_paused", "unknown", "full")
+            for info in sysfs.values()
+        )
+        hid_power = _read_dualsense_hid_power(force=need_hid)
 
-    # Backfill missing battery values from sysfs
-    filled = []
-    fast_controllers = []
-    for mac, bat, charging in batteries:
-        if bat is None and mac in sysfs:
-            bat = sysfs[mac]["battery"]
-            charging = sysfs[mac]["charging"]
-        filled.append((mac, bat, charging))
+    single_vds = len(connected) == 1
+    for it in connected:
+        mac = str(it.get("address", "")).lower()
+        if not mac:
+            continue
+        pwr = _resolve_controller_power(mac, it, sysfs, hid_power, single_pad=single_vds)
+        hs = bool(it.get("headset", False))
+        batteries.append((mac, pwr["battery"], pwr["charging"], pwr["power_state"]))
         fast_controllers.append({
             "address": mac,
-            "battery": bat,
-            "charging": charging,
-            "headset": headset_by_mac.get(mac, False),
+            "battery": pwr["battery"],
+            "charging": pwr["charging"],
+            "power_state": pwr["power_state"],
+            "hid_diag": pwr["hid_diag"],
+            "headset": hs,
         })
+        for key in _mac_variants(mac):
+            seen_macs.add(key)
 
-    return headset_present, filled, fast_controllers
+    remaining_sysfs = [mac for mac in sysfs if mac not in seen_macs]
+    single_sysfs = len(remaining_sysfs) == 1 and not fast_controllers
+    for mac in remaining_sysfs:
+        pwr = _resolve_controller_power(mac, None, sysfs, hid_power, single_pad=single_sysfs)
+        batteries.append((mac, pwr["battery"], pwr["charging"], pwr["power_state"]))
+        fast_controllers.append({
+            "address": mac,
+            "battery": pwr["battery"],
+            "charging": pwr["charging"],
+            "power_state": pwr["power_state"],
+            "hid_diag": pwr["hid_diag"],
+            "headset": False,
+        })
+        for key in _mac_variants(mac):
+            seen_macs.add(key)
+
+    return headset_present, batteries, fast_controllers
 
 
 class Plugin:
@@ -1414,11 +1639,11 @@ class Plugin:
                 sync_kyty = bool(cfg.get("sync_kyty_speaker", True))
                 sync_kyty_light = bool(cfg.get("sync_kyty_lightbar", True))
 
-                # 1. P2 headset auto-switch + battery/headset snapshot (single vdsd socket call)
+                # 1. P2 headset auto-switch + battery/power/headset snapshot (single vdsd socket call)
                 headset_present, batteries, fast_controllers = await asyncio.to_thread(_poll_vds_and_batteries_sync)
                 _FAST_HEADER_CACHE = fast_controllers
                 fast_sig = tuple(
-                    (c["address"], c["battery"], c["charging"], c["headset"])
+                    (c["address"], c["battery"], c["charging"], c["power_state"], c["hid_diag"], c["headset"])
                     for c in fast_controllers
                 )
                 if last_fast_sig is not None and fast_sig != last_fast_sig:
@@ -1449,16 +1674,20 @@ class Plugin:
                     await asyncio.to_thread(_apply_lightbar_preset_sync, st["preset"], st["brightness"], False)
                 was_kyty_running = kyty_running
 
-                # 3. Periodic low-battery red breathing glow (every 60s while <= threshold and not charging)
+                # 3. Periodic low-battery red breathing glow (ONLY when truly discharging with 0 < bat <= threshold)
                 now = time.monotonic()
                 if low_led_enabled:
                     should_glow = None
                     active_macs = set()
-                    for mac, bat, charging in batteries:
+                    for mac, bat, charging, power_state in batteries:
                         active_macs.add(mac)
-                        if bat is None:
-                            continue
-                        if charging or bat >= red_threshold + 5:
+                        if (
+                            power_state != "discharging"
+                            or charging
+                            or not isinstance(bat, int)
+                            or bat <= 0
+                            or bat >= red_threshold + 5
+                        ):
                             low_batt_last_glow.pop(mac, None)
                         elif bat <= red_threshold:
                             last_ts = low_batt_last_glow.get(mac)

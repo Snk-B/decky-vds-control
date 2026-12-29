@@ -74,6 +74,7 @@ const store = {
   steamLedSynced: false,
   listeners: new Set(),
   notifiedLow: new Set(),
+  notifiedFault: new Set(),
   notifiedNew: new Set(),
   emit() {
     for (const fn of this.listeners) {
@@ -149,20 +150,37 @@ async function refreshState() {
       }
 
       const lowLimit = store.settings.red_threshold || 20;
-      if (store.settings.low_battery_notify && toaster && toaster.toast) {
+      if (toaster && toaster.toast) {
         for (const c of store.controllers) {
-          if (typeof c.battery !== "number") continue;
-          if (!c.charging && c.battery <= lowLimit && !store.notifiedLow.has(c.address)) {
-            store.notifiedLow.add(c.address);
+          const ps = getPowerState(c);
+          const isFault = isFaultPowerState(ps);
+
+          if (store.settings.low_battery_notify) {
+            if (ps === "discharging" && typeof c.battery === "number" && c.battery > 0 && c.battery <= lowLimit && !store.notifiedLow.has(c.address)) {
+              store.notifiedLow.add(c.address);
+              try {
+                toaster.toast({
+                  title: "DualSense — Bateria Fraca",
+                  body: `Carga em ${c.battery}%`,
+                  duration: 5000,
+                });
+              } catch {}
+            } else if (ps !== "discharging" || (typeof c.battery === "number" && c.battery >= lowLimit + 5)) {
+              store.notifiedLow.delete(c.address);
+            }
+          }
+
+          if (isFault && !store.notifiedFault.has(c.address)) {
+            store.notifiedFault.add(c.address);
             try {
               toaster.toast({
-                title: "DualSense — Bateria Fraca",
-                body: `Carga em ${c.battery}%`,
-                duration: 5000,
+                title: "DualSense — Carga Pausada",
+                body: `${getPowerStatusLabel(ps)} (protecao ativa; bateria nao esta zerada).`,
+                duration: 6000,
               });
             } catch {}
-          } else if (c.charging || c.battery >= lowLimit + 5) {
-            store.notifiedLow.delete(c.address);
+          } else if (!isFault) {
+            store.notifiedFault.delete(c.address);
           }
         }
       }
@@ -217,14 +235,25 @@ function applyFastState(list) {
     }
     const nextBat = item.battery;
     const nextChg = !!item.charging;
+    const nextPs = item.power_state || (nextChg ? "charging" : "discharging");
+    const nextDiag = item.hid_diag || "";
     const nextHs = !!item.headset;
     if (
       existing.battery !== nextBat ||
       !!existing.charging !== nextChg ||
+      (existing.power_state || "") !== nextPs ||
+      (existing.hid_diag || "") !== nextDiag ||
       !!existing.headset !== nextHs
     ) {
       changed = true;
-      next.push({ ...existing, battery: nextBat, charging: nextChg, headset: nextHs });
+      next.push({
+        ...existing,
+        battery: nextBat,
+        charging: nextChg,
+        power_state: nextPs,
+        hid_diag: nextDiag,
+        headset: nextHs,
+      });
     } else {
       next.push(existing);
     }
@@ -531,9 +560,47 @@ function updateControllerVds(ctrl, patch) {
   }, 220);
 }
 
-function getBatteryColor(bat, charging, settings) {
+const FAULT_POWER_STATES = new Set([
+  "temp_error",
+  "voltage_or_temp_fault",
+  "charging_error",
+  "charge_paused",
+]);
+
+function getPowerState(c) {
+  if (c && c.power_state) return c.power_state;
+  return c && c.charging ? "charging" : "discharging";
+}
+
+function isFaultPowerState(ps) {
+  return FAULT_POWER_STATES.has(ps);
+}
+
+function getPowerStatusLabel(ps) {
+  switch (ps) {
+    case "discharging":
+      return "Na bateria";
+    case "charging":
+      return "Carregando";
+    case "full":
+      return "Bateria cheia";
+    case "temp_error":
+      return "Carga pausada (temperatura)";
+    case "voltage_or_temp_fault":
+      return "Carga pausada (tensao/temp)";
+    case "charging_error":
+      return "Erro de carregamento";
+    case "charge_paused":
+      return "Carga pausada";
+    default:
+      return "Status desconhecido";
+  }
+}
+
+function getBatteryColor(bat, charging, settings, powerState) {
   const s = settings || store.settings;
-  if (charging) return "#59bf40";
+  if (isFaultPowerState(powerState)) return "#f0b429";
+  if (charging || powerState === "charging" || powerState === "full") return "#59bf40";
   if (typeof bat !== "number") return "rgba(255,255,255,0.75)";
   const redAt = Number(s.red_threshold ?? 20);
   const yellowAt = Number(s.yellow_threshold ?? 50);
@@ -551,10 +618,13 @@ function buildHeaderInnerHTML(controllers, settings) {
   if (!settings.show_in_header || !controllers.length) return "";
   return controllers
     .map((c) => {
+      const ps = getPowerState(c);
+      const isFault = isFaultPowerState(ps);
+      const isCharging = c.charging || ps === "charging" || ps === "full";
       const bat = typeof c.battery === "number" ? Math.max(0, Math.min(100, c.battery)) : null;
-      const color = getBatteryColor(bat, c.charging, settings);
-      const textColor = "rgba(255,255,255,0.92)";
-      const fillW = bat === null ? 0 : Math.round((bat / 100) * 14);
+      const color = getBatteryColor(bat, isCharging, settings, ps);
+      const textColor = isFault ? "#f0b429" : "rgba(255,255,255,0.92)";
+      const fillW = isFault || bat === null ? 0 : Math.round((bat / 100) * 14);
       const headsetSvg = c.headset
         ? `<svg width="16" height="14" viewBox="0 0 24 21" fill="none" style="display:block;opacity:0.92;flex-shrink:0;margin-right:4px">
         <path d="M4 13.5V11C4 6.58 7.58 3 12 3C16.42 3 20 6.58 20 11V13.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
@@ -567,19 +637,24 @@ function buildHeaderInnerHTML(controllers, settings) {
         <circle cx="8" cy="12" r="1.1" fill="currentColor"/>
         <circle cx="16" cy="12" r="1.1" fill="currentColor"/>
       </svg>`;
-      const bolt = c.charging
+      const innerIcon = isFault
+        ? `<rect x="9.3" y="3.2" width="1.6" height="4.8" rx="0.8" fill="#f0b429"/><circle cx="10.1" cy="9.9" r="0.95" fill="#f0b429"/>`
+        : isCharging
         ? `<path d="M11.5 2.5L7.5 7.5H10.5L9.5 11.5L13.5 6.5H10.5L11.5 2.5Z" fill="#0e141b"/>`
         : "";
       const batSvg = `<svg width="22" height="14" viewBox="0 0 22 14" fill="none" style="display:block;flex-shrink:0">
-        <rect x="1" y="2" width="18" height="10" rx="2" stroke="currentColor" stroke-width="1.5" opacity="0.88"/>
-        <rect x="19.5" y="4.8" width="2" height="4.4" rx="0.8" fill="currentColor" opacity="0.88"/>
+        <rect x="1" y="2" width="18" height="10" rx="2" stroke="${isFault ? "#f0b429" : "currentColor"}" stroke-width="1.5" opacity="0.90"/>
+        <rect x="19.5" y="4.8" width="2" height="4.4" rx="0.8" fill="${isFault ? "#f0b429" : "currentColor"}" opacity="0.90"/>
         <rect x="3" y="4" width="${fillW}" height="6" rx="1" fill="${color}"/>
-        ${bolt}
+        ${innerIcon}
       </svg>`;
-      const pctText =
-        settings.show_percentage && bat !== null
-          ? `<span style="font-size:13px;font-weight:500;line-height:1;color:${textColor};font-variant-numeric:tabular-nums">${bat}%</span>`
-          : "";
+      const pctText = !settings.show_percentage
+        ? ""
+        : isFault
+        ? `<span style="font-size:11px;font-weight:600;line-height:1;color:${textColor}">Pausa</span>`
+        : bat !== null
+        ? `<span style="font-size:13px;font-weight:500;line-height:1;color:${textColor};font-variant-numeric:tabular-nums">${bat}%</span>`
+        : "";
       return `<span style="display:inline-flex;align-items:center;gap:4px;color:rgba(255,255,255,0.90)">${headsetSvg}${padSvg}${batSvg}${pctText}</span>`;
     })
     .join(`<span style="width:8px;display:inline-block"></span>`);
@@ -922,17 +997,34 @@ function Content() {
             })
           )
         : controllers.map((c) => {
+            const ps = getPowerState(c);
+            const isFault = isFaultPowerState(ps);
             const bat = typeof c.battery === "number" ? c.battery : null;
-            const color = getBatteryColor(bat, c.charging, settings);
-            const statusText = c.charging ? "Carregando" : "Na bateria";
+            const color = getBatteryColor(bat, c.charging, settings, ps);
+            const statusText = getPowerStatusLabel(ps);
             const extras = [
               c.path || c.source,
               c.firmware ? `FW ${c.firmware}` : "",
               c.source === "vds" ? (c.mic_muted ? "Mic mutado" : "Mic ativo") : "",
               c.headset ? "Headset P2" : "",
+              isFault && c.hid_diag ? `HID ${c.hid_diag}` : "",
             ]
               .filter(Boolean)
               .join(" • ");
+            const powerFaultBadge = isFault
+              ? h(
+                  "span",
+                  {
+                    style: {
+                      fontSize: "10px",
+                      color: "#f0b429",
+                      fontWeight: 600,
+                      marginTop: "2px",
+                    },
+                  },
+                  "Protecao de carga ativa — bateria nao esta zerada; alerta de bateria fraca pausado."
+                )
+              : null;
             const fwBadge = c.firmware_update
               ? h(
                   "span",
@@ -997,19 +1089,20 @@ function Content() {
                       { style: { fontSize: "11px", opacity: 0.68 } },
                       `${statusText}${extras ? " • " + extras : ""}`
                     ),
+                    powerFaultBadge,
                     fwBadge
                   ),
                   h(
                     "span",
                     {
                       style: {
-                        fontSize: "18px",
+                        fontSize: isFault && bat === null ? "14px" : "18px",
                         fontWeight: 700,
                         color,
                         fontVariantNumeric: "tabular-nums",
                       },
                     },
-                    bat !== null ? `${bat}%` : "--%"
+                    isFault && bat === null ? "Pausa" : bat !== null ? `${bat}%` : "--%"
                   )
                 ),
                 h(
@@ -1025,7 +1118,7 @@ function Content() {
                   },
                   h("div", {
                     style: {
-                      width: `${bat !== null ? bat : 0}%`,
+                      width: `${isFault || bat === null ? 0 : bat}%`,
                       height: "100%",
                       background: color,
                       transition: "width 250ms ease, background 250ms ease",
