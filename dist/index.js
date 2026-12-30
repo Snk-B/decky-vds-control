@@ -38,6 +38,7 @@ const flashLowBatteryLedApi = callable("flash_low_battery_led");
 const testAdaptiveTriggersApi = callable("test_adaptive_triggers");
 const setMicEnabledApi = callable("set_mic_enabled");
 const setMicVolumeApi = callable("set_mic_volume");
+const applyHwAudioGainsApi = callable("apply_hw_audio_gains");
 const setHeadphoneDefaultApi = callable("set_headphone_default");
 const attachControllerApi = callable("attach_controller");
 const installOrStartVdsApi = callable("install_or_start_vds");
@@ -71,7 +72,11 @@ const store = {
     sync_kyty_speaker: true,
     sync_kyty_lightbar: true,
     speaker_boost: false,
+    speaker_pre_gain: 2,
+    headphone_boost: false,
+    headphone_hw_gain: 102,
     mic_boost: false,
+    mic_hw_gain: 32,
     check_plugin_updates: true,
   },
   steamLedSynced: false,
@@ -548,6 +553,34 @@ function updateMicVolume(vol) {
   }, 180);
 }
 
+let hwGainDebounceTimer = null;
+function applyHwAudioGains(patch, playChime = false) {
+  const next = { ...store.settings, ...patch };
+  if (!next.speaker_boost) next.speaker_pre_gain = Math.min(2, next.speaker_pre_gain ?? 2);
+  if (!next.headphone_boost) next.headphone_hw_gain = Math.min(102, next.headphone_hw_gain ?? 102);
+  if (!next.mic_boost) next.mic_hw_gain = Math.min(32, next.mic_hw_gain ?? 32);
+  store.settings = next;
+  store.emit();
+  if (hwGainDebounceTimer) clearTimeout(hwGainDebounceTimer);
+  hwGainDebounceTimer = setTimeout(async () => {
+    try {
+      const saved = await setSettingsApi(store.settings);
+      if (saved && typeof saved === "object") {
+        store.settings = { ...store.settings, ...saved };
+        store.emit();
+      }
+      await applyHwAudioGainsApi(
+        store.settings.speaker_pre_gain,
+        store.settings.headphone_hw_gain,
+        store.settings.mic_hw_gain,
+        !!playChime
+      );
+    } catch (e) {
+      console.error("VDS Control applyHwAudioGains error", e);
+    }
+  }, 180);
+}
+
 let kytyVolDebounceTimer = null;
 function updateKytySpeakerVol(vol) {
   if (store.kyty) {
@@ -739,13 +772,18 @@ function syncHeaderDom(forceReposition = false) {
   }
 
   const pos = store.settings.header_position || "before_bell";
+  const minRightX = spWin.innerWidth * 0.45;
 
-  // Fast path: slot already mounted and position unchanged -> skip full DOM TreeWalker!
+  // Fast path: slot already mounted, position unchanged, and still safely on the right half
   if (slot && slot.isConnected && !forceReposition && lastHeaderPosition === pos) {
-    if (slot.innerHTML !== html) {
-      slot.innerHTML = html;
+    const sRect = slot.getBoundingClientRect();
+    const isOnRight = sRect.width > 0 && sRect.left >= minRightX;
+    if (isOnRight) {
+      if (slot.innerHTML !== html) {
+        slot.innerHTML = html;
+      }
+      return;
     }
-    return;
   }
 
   const anchor = findClockAnchor(spWin);
@@ -764,22 +802,35 @@ function syncHeaderDom(forceReposition = false) {
   const realChildren = Array.from(anchor.container.children).filter((el) => el.id !== SLOT_ID);
   const clockIdx = realChildren.indexOf(anchor.before);
 
+  const safeTargets = [anchor.before];
+  for (let i = clockIdx - 1; i >= 0; i--) {
+    const el = realChildren[i];
+    const r = el.getBoundingClientRect();
+    const cs = spWin.getComputedStyle(el);
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (r.left < minRightX || r.width >= spWin.innerWidth * 0.25) break;
+    const ml = parseFloat(cs.marginLeft || "0") || 0;
+    if (ml > 60) break;
+    safeTargets.push(el);
+  }
+
   let offset = 3;
   if (pos === "before_net") offset = 2;
   else if (pos === "before_clock") offset = 0;
 
-  const targetBefore =
-    offset === 0
-      ? anchor.before
-      : clockIdx >= offset
-      ? realChildren[clockIdx - offset]
-      : realChildren[0] || anchor.before;
+  let targetIdx = Math.min(offset, safeTargets.length - 1);
+  let targetBefore = safeTargets[targetIdx];
 
   if (slot.parentElement !== anchor.container || slot.nextElementSibling !== targetBefore) {
     anchor.container.insertBefore(slot, targetBefore);
   }
   if (slot.innerHTML !== html) {
     slot.innerHTML = html;
+  }
+  while (targetIdx > 0 && slot.getBoundingClientRect().left < minRightX) {
+    targetIdx--;
+    targetBefore = safeTargets[targetIdx];
+    anchor.container.insertBefore(slot, targetBefore);
   }
   lastHeaderPosition = pos;
 }
@@ -859,6 +910,15 @@ const PAD_CLICK_OPTIONS = [
   { data: "off", label: "Desligado" },
 ];
 
+const SPEAKER_PREGAIN_OPTIONS = [
+  { data: 2, label: "+6 dB (Padrao PS5)" },
+  { data: 3, label: "+9 dB (+3 dB)" },
+  { data: 4, label: "+12 dB (+6 dB)" },
+  { data: 5, label: "+15 dB (+9 dB)" },
+  { data: 6, label: "+18 dB (+12 dB)" },
+  { data: 7, label: "+21 dB (Maximo DSP)" },
+];
+
 function Content() {
   const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
   const [loading, setLoading] = React.useState(false);
@@ -890,7 +950,7 @@ function Content() {
           title: "VDS Control",
           body: u?.available
             ? `Nova versao v${u.latest} disponivel!`
-            : `Voce ja esta na versao mais recente (v${u?.current || "1.5.0"}).`,
+            : `Voce ja esta na versao mais recente (v${u?.current || "1.10.0"}).`,
           duration: 4500,
         });
       }
@@ -1287,7 +1347,15 @@ function Content() {
               layout: "below",
               description: "Sony oficial: Haptics 100%, Speaker 85% (Kyty 100%), Mic 100%, LED 100%, Overdrive OFF",
               onClick: async () => {
-                const nextSettings = { ...store.settings, speaker_boost: false, mic_boost: false };
+                const nextSettings = {
+                  ...store.settings,
+                  speaker_boost: false,
+                  speaker_pre_gain: 2,
+                  mic_boost: false,
+                  mic_hw_gain: 32,
+                  headphone_boost: false,
+                  headphone_hw_gain: 102,
+                };
                 store.settings = nextSettings;
                 store.emit();
                 try {
@@ -1298,6 +1366,9 @@ function Content() {
                   }
                 } catch (e) {
                   console.error("VDS Control PS5 defaults settings error", e);
+                }
+                if (controllers.length > 0) {
+                  applyHwAudioGainsApi(2, 102, 32, false).catch(() => {});
                 }
                 if (audio) {
                   updateAudioVolumes(85, 100, true);
@@ -1370,21 +1441,36 @@ function Content() {
           h(DFL.ToggleField, {
             label: "Aumento de ganho (Alto-falante)",
             description: settings.speaker_boost
-              ? "ATENCAO: acima de 100% ultrapassa a especificacao — risco de distorcao ou desgaste do alto-falante"
-              : "Desligado — padrao Sony (teto 100% / 0 dB, sem distorcao)",
+              ? "ATENCAO: libera pre-amp de hardware ate +21 dB e volume ate 150% — risco de distorcao"
+              : "Desligado — padrao Sony (teto 100% / pre-amp +6 dB)",
             checked: !!settings.speaker_boost,
             onChange: async (v) => {
-              await updateSetting("speaker_boost", v);
-              if (
-                !v &&
-                (audio.speaker_vol > 100 ||
-                  (kyty?.installed && settings.sync_kyty_speaker !== false && (kyty.speaker_vol ?? 100) > 100))
-              ) {
-                updateAudioVolumes(Math.min(100, audio.speaker_vol), audio.haptics_vol, false);
+              if (!v) {
+                applyHwAudioGains({ speaker_boost: false, speaker_pre_gain: 2 }, false);
+                if (
+                  audio.speaker_vol > 100 ||
+                  (kyty?.installed && settings.sync_kyty_speaker !== false && (kyty.speaker_vol ?? 100) > 100)
+                ) {
+                  updateAudioVolumes(Math.min(100, audio.speaker_vol), audio.haptics_vol, false);
+                }
+              } else {
+                await updateSetting("speaker_boost", true);
               }
             },
           })
         ),
+        settings.speaker_boost &&
+          h(
+            DFL.PanelSectionRow,
+            null,
+            h(DFL.DropdownItem, {
+              label: "Pre-amp de hardware (Alto-falante)",
+              description: "Compressor/pre-amp real no chip do DualSense (toca sininho)",
+              rgOptions: SPEAKER_PREGAIN_OPTIONS,
+              selectedOption: Math.max(2, settings.speaker_pre_gain ?? 2),
+              onChange: (opt) => applyHwAudioGains({ speaker_pre_gain: opt.data }, true),
+            })
+          ),
         kyty?.installed &&
           h(
             DFL.PanelSectionRow,
@@ -1478,17 +1564,42 @@ function Content() {
             DFL.PanelSectionRow,
             null,
             h(DFL.ToggleField, {
-              label: "Aumento de ganho (Microfone)",
+              label: "Aumento de ganho (Microfone — controle / P2)",
               description: settings.mic_boost
-                ? "ATENCAO: acima de 100% pode gerar ruido/clipping no microfone"
-                : "Desligado — padrao Sony (teto 100% / 0 dB)",
+                ? "ATENCAO: libera ganho de hardware ate 100% e volume ate 150% — pode gerar ruido/clipping"
+                : "Desligado — padrao Sony (ganho DSP 50% / volume 100%)",
               checked: !!settings.mic_boost,
               onChange: async (v) => {
-                await updateSetting("mic_boost", v);
-                if (!v && (audio.mic_vol ?? 100) > 100) {
-                  updateMicVolume(100);
+                if (!v) {
+                  applyHwAudioGains({ mic_boost: false, mic_hw_gain: 32 }, false);
+                  if ((audio.mic_vol ?? 100) > 100) {
+                    updateMicVolume(100);
+                  }
+                } else {
+                  await updateSetting("mic_boost", true);
                 }
               },
+            })
+          ),
+        audio.mic_source &&
+          settings.mic_boost &&
+          h(
+            DFL.PanelSectionRow,
+            null,
+            h(DFL.SliderField, {
+              label: "Ganho de hardware (Mic interno / P2)",
+              description: "Pre-amp real do DualSense (atua no mic embutido e no mic do fone P2)",
+              value: Math.round(((settings.mic_hw_gain ?? 32) / 64) * 100),
+              min: 50,
+              max: 100,
+              step: 5,
+              showValue: true,
+              valueSuffix: "%",
+              onChange: (pct) =>
+                applyHwAudioGains(
+                  { mic_hw_gain: Math.max(32, Math.min(64, Math.round((pct / 100) * 64))) },
+                  false
+                ),
             })
           ),
         h(
@@ -1521,6 +1632,44 @@ function Content() {
                 store.emit();
                 await setHeadphoneDefaultApi(v);
               },
+            })
+          ),
+        h(
+          DFL.PanelSectionRow,
+          null,
+          h(DFL.ToggleField, {
+            label: "Aumento de ganho (Fone P2)",
+            description: settings.headphone_boost
+              ? "ATENCAO: libera amplificador interno P2 ate 100% — cuidado com volume alto nos ouvidos"
+              : "Desligado — padrao Sony (amplificador P2 em 80%)",
+            checked: !!settings.headphone_boost,
+            onChange: async (v) => {
+              if (!v) {
+                applyHwAudioGains({ headphone_boost: false, headphone_hw_gain: 102 }, false);
+              } else {
+                await updateSetting("headphone_boost", true);
+              }
+            },
+          })
+        ),
+        settings.headphone_boost &&
+          h(
+            DFL.PanelSectionRow,
+            null,
+            h(DFL.SliderField, {
+              label: "Ganho de hardware (Fone P2)",
+              description: "Amplificador de hardware 3,5 mm do DualSense (0x66..0x7F)",
+              value: Math.round(((settings.headphone_hw_gain ?? 102) / 127) * 100),
+              min: 80,
+              max: 100,
+              step: 5,
+              showValue: true,
+              valueSuffix: "%",
+              onChange: (pct) =>
+                applyHwAudioGains(
+                  { headphone_hw_gain: Math.max(102, Math.min(127, Math.round((pct / 100) * 127))) },
+                  false
+                ),
             })
           )
       ),
@@ -1696,7 +1845,7 @@ function Content() {
         null,
         h(DFL.ToggleField, {
           label: "Avisar atualizacoes do plugin",
-          description: `Versao atual: v${update?.current || "1.6.1"}`,
+          description: `Versao atual: v${update?.current || "1.10.0"}`,
           checked: settings.check_plugin_updates !== false,
           onChange: (v) => updateSetting("check_plugin_updates", v),
         })
@@ -1748,6 +1897,7 @@ const index = definePlugin(() => {
         else if (typeof api.removeEventListener === "function") api.removeEventListener("vds_fast_state", applyFastState);
       } catch {}
       if (audioDebounceTimer) clearTimeout(audioDebounceTimer);
+      if (hwGainDebounceTimer) clearTimeout(hwGainDebounceTimer);
       if (kytyVolDebounceTimer) clearTimeout(kytyVolDebounceTimer);
       if (vdsDebounceTimer) clearTimeout(vdsDebounceTimer);
       if (steamLedSaveTimer) clearTimeout(steamLedSaveTimer);

@@ -27,7 +27,7 @@ UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
 GITHUB_REPO = "Snk-B/decky-vds-control"
-PLUGIN_VERSION = "1.9.0"
+PLUGIN_VERSION = "1.10.0"
 
 _HID_POWER_CACHE = {"ts": 0.0, "data": {}}
 _HID_POWER_TTL = 10.0
@@ -80,8 +80,12 @@ DEFAULT_SETTINGS = {
     "auto_switch_headphone": True,     # Auto-route audio to DualSense P2 when headset plugged in
     "sync_kyty_speaker": True,         # Sync DualSense speaker volume with KytyPS5-Native (if installed)
     "sync_kyty_lightbar": True,        # Sync DualSense lightbar brightness with KytyPS5-Native (if installed)
-    "speaker_boost": False,            # Allow speaker volume above Sony 100% (0 dB) spec
-    "mic_boost": False,                # Allow microphone volume above Sony 100% (0 dB) spec
+    "speaker_boost": False,            # Allow speaker volume/pre-gain above Sony PS5 spec
+    "speaker_pre_gain": 2,             # 0..7 -> +0..+21 dB (+3 dB steps; PS5/Kyty default = 2 / +6 dB)
+    "headphone_boost": False,          # Allow P2 headphone hardware amp above 80% safe Sony ceiling
+    "headphone_hw_gain": 102,          # 0..127 (USB rep[5]; 102 = ~80%, 127 = 100% / 0x7F)
+    "mic_boost": False,                # Allow microphone volume/HW gain above Sony PS5 spec
+    "mic_hw_gain": 32,                 # 0..64 (USB rep[7]; 32 = 50% clean PS5 gain, 64 = 100% / 0x40)
     "check_plugin_updates": True,      # Notify & allow 1-click self-update from GitHub Releases
 }
 
@@ -530,12 +534,56 @@ def _enable_dualsense_internal_speaker():
             rep[2] = 0x80
             rep[6] = 0x64  # speaker volume (0..0x64)
             rep[8] = 0x30  # audio_flags: right channel to internal speaker, headphones muted
-            rep[38] = 0x02 # audio_flags2: speaker preamp +6 dB
+            cfg = _read_settings_snapshot()
+            max_pre = 7 if cfg.get("speaker_boost", False) else 2
+            sp_pre = max(0, min(max_pre, int(cfg.get("speaker_pre_gain", 2))))
+            rep[38] = sp_pre  # audio_flags2: speaker preamp (+0..+21 dB; default +6 dB)
             os.write(fd, bytes(rep))
         finally:
             os.close(fd)
     except OSError:
         pass
+
+
+def _apply_dualsense_hw_gains_sync(speaker_pre_gain=None, headphone_hw_gain=None, mic_hw_gain=None):
+    """Apply real DualSense DSP hardware audio gains via USB Output Report 0x02 without touching routing."""
+    cfg = _read_settings_snapshot()
+    max_pre = 7 if cfg.get("speaker_boost", False) else 2
+    max_hp = 127 if cfg.get("headphone_boost", False) else 102
+    max_mic = 64 if cfg.get("mic_boost", False) else 32
+
+    sp_pre = max(0, min(max_pre, int(cfg.get("speaker_pre_gain", 2) if speaker_pre_gain is None else speaker_pre_gain)))
+    hp_hw = max(0, min(max_hp, int(cfg.get("headphone_hw_gain", 102) if headphone_hw_gain is None else headphone_hw_gain)))
+    mic_hw = max(0, min(max_mic, int(cfg.get("mic_hw_gain", 32) if mic_hw_gain is None else mic_hw_gain)))
+
+    dev = _find_dualsense_usb_hidraw()
+    if not dev:
+        return {"ok": False, "error": "DualSense USB hidraw nao encontrado"}
+    try:
+        fd = os.open(dev, os.O_WRONLY)
+        try:
+            rep = bytearray(48)
+            rep[0] = 0x02
+            # CRITICAL: only set 0x10 (headphone vol) + 0x40 (mic vol) on valid_flag0,
+            # and 0x80 (audio_control2 / speaker_comp_pre_gain) on valid_flag1.
+            # Do NOT set 0x20 (speaker_vol) or 0x80 (audio_control) here so vds-mango
+            # never overrides automatic P2 headphone / internal speaker output routing!
+            rep[1] = 0x10 | 0x40
+            rep[2] = 0x80
+            rep[5] = hp_hw
+            rep[7] = mic_hw
+            rep[38] = sp_pre
+            os.write(fd, bytes(rep))
+        finally:
+            os.close(fd)
+        return {
+            "ok": True,
+            "speaker_pre_gain": sp_pre,
+            "headphone_hw_gain": hp_hw,
+            "mic_hw_gain": mic_hw,
+        }
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
 
 
 def _play_speaker_chime_sync(sink_name=None, sink_serial=""):
@@ -1659,6 +1707,8 @@ class Plugin:
         low_batt_last_glow = {}
         last_kyty_mtime = 0.0
         was_kyty_running = False
+        last_hw_dev = None
+        kyty_hw_reapply_at = 0.0
         LOW_BATT_GLOW_INTERVAL = 60.0
 
         while True:
@@ -1697,14 +1747,37 @@ class Plugin:
                         )
                         await asyncio.to_thread(_set_headphone_default_sync, headset_present)
 
-                # 2. Restore saved DualSense lightbar when KytyPS5-Native exits (Kyty sets LED to 0 0 0 on exit)
+                # 2. Apply saved DualSense hardware DSP audio gains on pad connect & after Kyty starts; restore lightbar on exit
+                cur_hw_dev = await asyncio.to_thread(_find_dualsense_usb_hidraw)
+                if cur_hw_dev and cur_hw_dev != last_hw_dev:
+                    hw_res = await asyncio.to_thread(_apply_dualsense_hw_gains_sync)
+                    if hw_res.get("ok"):
+                        decky.logger.info(
+                            f"VDS Control: applied DualSense HW gains on {cur_hw_dev} "
+                            f"(pre={hw_res['speaker_pre_gain']}, hp={hw_res['headphone_hw_gain']}, mic={hw_res['mic_hw_gain']})"
+                        )
+                last_hw_dev = cur_hw_dev
+
                 kyty_running = await asyncio.to_thread(_is_kyty_game_running)
+                if not was_kyty_running and kyty_running:
+                    kyty_hw_reapply_at = time.monotonic() + 8.0
                 if was_kyty_running and not kyty_running:
+                    kyty_hw_reapply_at = 0.0
                     decky.logger.info("VDS Control: KytyPS5-Native exited -> restoring saved lightbar")
                     await asyncio.sleep(1.0)
                     st = _get_saved_lightbar_state()
                     await asyncio.to_thread(_apply_lightbar_preset_sync, st["preset"], st["brightness"], False)
                 was_kyty_running = kyty_running
+
+                if kyty_hw_reapply_at > 0 and time.monotonic() >= kyty_hw_reapply_at:
+                    kyty_hw_reapply_at = 0.0
+                    if cur_hw_dev:
+                        hw_res = await asyncio.to_thread(_apply_dualsense_hw_gains_sync)
+                        if hw_res.get("ok"):
+                            decky.logger.info(
+                                f"VDS Control: reapplied DualSense HW gains after Kyty launch "
+                                f"(pre={hw_res['speaker_pre_gain']}, hp={hw_res['headphone_hw_gain']}, mic={hw_res['mic_hw_gain']})"
+                            )
 
                 # 3. Periodic low-battery red breathing glow (ONLY when truly discharging with 0 < bat <= threshold)
                 now = time.monotonic()
@@ -1846,6 +1919,12 @@ class Plugin:
     async def set_mic_volume(self, mic_vol):
         return await asyncio.to_thread(_set_mic_volume_sync, mic_vol)
 
+    async def apply_hw_audio_gains(self, speaker_pre_gain=None, headphone_hw_gain=None, mic_hw_gain=None, play_chime=False):
+        res = await asyncio.to_thread(_apply_dualsense_hw_gains_sync, speaker_pre_gain, headphone_hw_gain, mic_hw_gain)
+        if play_chime and res.get("ok"):
+            await asyncio.to_thread(_play_speaker_chime_sync)
+        return res
+
     async def set_headphone_default(self, enabled):
         return await asyncio.to_thread(_set_headphone_default_sync, enabled)
 
@@ -1899,6 +1978,9 @@ class Plugin:
                     merged["red_threshold"] = max(5, min(merged["yellow_threshold"] - 5, merged["red_threshold"]))
                     merged["lightbar_brightness"] = max(0, min(100, merged["lightbar_brightness"]))
                     merged["lightbar_rgb"] = _sanitize_rgb_str(merged["lightbar_rgb"])
+                    merged["speaker_pre_gain"] = max(0, min(7 if merged["speaker_boost"] else 2, merged["speaker_pre_gain"]))
+                    merged["headphone_hw_gain"] = max(0, min(127 if merged["headphone_boost"] else 102, merged["headphone_hw_gain"]))
+                    merged["mic_hw_gain"] = max(0, min(64 if merged["mic_boost"] else 32, merged["mic_hw_gain"]))
                 tmp_path = SETTINGS_FILE + ".tmp"
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(merged, f, indent=2)
