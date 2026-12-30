@@ -27,7 +27,7 @@ UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
 GITHUB_REPO = "Snk-B/decky-vds-control"
-PLUGIN_VERSION = "1.10.0"
+PLUGIN_VERSION = "1.10.1"
 
 _HID_POWER_CACHE = {"ts": 0.0, "data": {}}
 _HID_POWER_TTL = 10.0
@@ -81,11 +81,11 @@ DEFAULT_SETTINGS = {
     "sync_kyty_speaker": True,         # Sync DualSense speaker volume with KytyPS5-Native (if installed)
     "sync_kyty_lightbar": True,        # Sync DualSense lightbar brightness with KytyPS5-Native (if installed)
     "speaker_boost": False,            # Allow speaker volume/pre-gain above Sony PS5 spec
-    "speaker_pre_gain": 2,             # 0..7 -> +0..+21 dB (+3 dB steps; PS5/Kyty default = 2 / +6 dB)
-    "headphone_boost": False,          # Allow P2 headphone hardware amp above 80% safe Sony ceiling
-    "headphone_hw_gain": 102,          # 0..127 (USB rep[5]; 102 = ~80%, 127 = 100% / 0x7F)
+    "speaker_pre_gain": 2,             # 0..7 -> +0..+21 dB (+3 dB steps; Sony hid-playstation/Kyty exact = 2 / +6 dB)
+    "headphone_boost": False,          # Allow P2 headphone PipeWire volume above Sony 100% (0 dB) spec
+    "headphone_hw_gain": 127,          # 0..127 (USB rep[5]; Sony exact kInitialSetStateData = 0x7F / 127)
     "mic_boost": False,                # Allow microphone volume/HW gain above Sony PS5 spec
-    "mic_hw_gain": 32,                 # 0..64 (USB rep[7]; 32 = 50% clean PS5 gain, 64 = 100% / 0x40)
+    "mic_hw_gain": 8,                  # 0..64 (USB rep[7]; Sony exact kOutputMicVolumeDefault = 0x08 / 8)
     "check_plugin_updates": True,      # Notify & allow 1-click self-update from GitHub Releases
 }
 
@@ -549,12 +549,12 @@ def _apply_dualsense_hw_gains_sync(speaker_pre_gain=None, headphone_hw_gain=None
     """Apply real DualSense DSP hardware audio gains via USB Output Report 0x02 without touching routing."""
     cfg = _read_settings_snapshot()
     max_pre = 7 if cfg.get("speaker_boost", False) else 2
-    max_hp = 127 if cfg.get("headphone_boost", False) else 102
-    max_mic = 64 if cfg.get("mic_boost", False) else 32
+    max_hp = 127
+    max_mic = 64 if cfg.get("mic_boost", False) else 8
 
     sp_pre = max(0, min(max_pre, int(cfg.get("speaker_pre_gain", 2) if speaker_pre_gain is None else speaker_pre_gain)))
-    hp_hw = max(0, min(max_hp, int(cfg.get("headphone_hw_gain", 102) if headphone_hw_gain is None else headphone_hw_gain)))
-    mic_hw = max(0, min(max_mic, int(cfg.get("mic_hw_gain", 32) if mic_hw_gain is None else mic_hw_gain)))
+    hp_hw = max(0, min(max_hp, int(cfg.get("headphone_hw_gain", 127) if headphone_hw_gain is None else headphone_hw_gain)))
+    mic_hw = max(0, min(max_mic, int(cfg.get("mic_hw_gain", 8) if mic_hw_gain is None else mic_hw_gain)))
 
     dev = _find_dualsense_usb_hidraw()
     if not dev:
@@ -1189,8 +1189,14 @@ def _set_dualsense_volumes_sync(speaker_vol, haptics_vol, play_chime=False, sync
     info = _get_dualsense_sink_info()
     if not info:
         return {"ok": False, "error": "DualSense audio sink not found"}
+    headset_active = False
+    if os.path.exists(VDS_SOCK):
+        items = _vds_request({"command": "list"}, timeout=0.6)
+        if items and any(it.get("connected") and it.get("headset") for it in items):
+            headset_active = True
     cfg = _read_settings_snapshot()
-    max_sp = 150 if cfg.get("speaker_boost", False) else 100
+    boost_flag = "headphone_boost" if headset_active else "speaker_boost"
+    max_sp = 150 if cfg.get(boost_flag, False) else 100
     sp = max(0, min(max_sp, int(speaker_vol)))
     hp = max(0, min(100, int(haptics_vol)))
     try:
@@ -1208,14 +1214,14 @@ def _set_dualsense_volumes_sync(speaker_vol, haptics_vol, play_chime=False, sync
             timeout=2,
         )
         kyty_res = None
-        if sync_kyty:
+        if sync_kyty and not headset_active:
             kyty_info = _get_kyty_speaker_info_sync()
             if kyty_info.get("installed"):
                 kyty_vol = _map_speaker_to_kyty(sp)
                 kyty_res = _set_kyty_speaker_vol_sync(kyty_vol)
-        if res.returncode == 0 and play_chime and sp > 0:
+        if res.returncode == 0 and play_chime and not headset_active and sp > 0:
             _play_speaker_chime_sync(info["sink"], info.get("serial", ""))
-        return {"ok": res.returncode == 0, "speaker_vol": sp, "haptics_vol": hp, "kyty": kyty_res}
+        return {"ok": res.returncode == 0, "speaker_vol": sp, "haptics_vol": hp, "headset": headset_active, "kyty": kyty_res}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -1979,8 +1985,8 @@ class Plugin:
                     merged["lightbar_brightness"] = max(0, min(100, merged["lightbar_brightness"]))
                     merged["lightbar_rgb"] = _sanitize_rgb_str(merged["lightbar_rgb"])
                     merged["speaker_pre_gain"] = max(0, min(7 if merged["speaker_boost"] else 2, merged["speaker_pre_gain"]))
-                    merged["headphone_hw_gain"] = max(0, min(127 if merged["headphone_boost"] else 102, merged["headphone_hw_gain"]))
-                    merged["mic_hw_gain"] = max(0, min(64 if merged["mic_boost"] else 32, merged["mic_hw_gain"]))
+                    merged["headphone_hw_gain"] = max(0, min(127, merged["headphone_hw_gain"]))
+                    merged["mic_hw_gain"] = max(0, min(64 if merged["mic_boost"] else 8, merged["mic_hw_gain"]))
                 tmp_path = SETTINGS_FILE + ".tmp"
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(merged, f, indent=2)

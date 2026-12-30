@@ -74,9 +74,9 @@ const store = {
     speaker_boost: false,
     speaker_pre_gain: 2,
     headphone_boost: false,
-    headphone_hw_gain: 102,
+    headphone_hw_gain: 127,
     mic_boost: false,
-    mic_hw_gain: 32,
+    mic_hw_gain: 8,
     check_plugin_updates: true,
   },
   steamLedSynced: false,
@@ -511,10 +511,13 @@ function mapSpeakerToKyty(speakerVol) {
 }
 
 function updateAudioVolumes(speakerVol, hapticsVol, playChime) {
-  const maxSp = store.settings.speaker_boost ? 150 : 100;
+  const hasHeadset = store.controllers.some((c) => !!c.headset);
+  const boostOn = hasHeadset ? !!store.settings.headphone_boost : !!store.settings.speaker_boost;
+  const maxSp = boostOn ? 150 : 100;
   const sp = Math.max(0, Math.min(maxSp, Math.round(speakerVol)));
   const hp = Math.max(0, Math.min(100, Math.round(hapticsVol)));
-  const syncKyty = !!(store.kyty?.installed && store.settings.sync_kyty_speaker !== false);
+  const syncKyty = !hasHeadset && !!(store.kyty?.installed && store.settings.sync_kyty_speaker !== false);
+  const chime = hasHeadset ? false : !!playChime;
   if (store.audio) {
     store.audio = { ...store.audio, speaker_vol: sp, haptics_vol: hp };
   }
@@ -525,7 +528,7 @@ function updateAudioVolumes(speakerVol, hapticsVol, playChime) {
   if (audioDebounceTimer) clearTimeout(audioDebounceTimer);
   audioDebounceTimer = setTimeout(async () => {
     try {
-      const res = await setAudioVolumesApi(sp, hp, !!playChime, syncKyty);
+      const res = await setAudioVolumesApi(sp, hp, chime, syncKyty);
       if (res?.kyty?.mtime) {
         store.lastKytyMtime = res.kyty.mtime;
       }
@@ -556,9 +559,9 @@ function updateMicVolume(vol) {
 let hwGainDebounceTimer = null;
 function applyHwAudioGains(patch, playChime = false) {
   const next = { ...store.settings, ...patch };
-  if (!next.speaker_boost) next.speaker_pre_gain = Math.min(2, next.speaker_pre_gain ?? 2);
-  if (!next.headphone_boost) next.headphone_hw_gain = Math.min(102, next.headphone_hw_gain ?? 102);
-  if (!next.mic_boost) next.mic_hw_gain = Math.min(32, next.mic_hw_gain ?? 32);
+  if (!next.speaker_boost) next.speaker_pre_gain = 2;
+  next.headphone_hw_gain = 127;
+  if (!next.mic_boost) next.mic_hw_gain = 8;
   store.settings = next;
   store.emit();
   if (hwGainDebounceTimer) clearTimeout(hwGainDebounceTimer);
@@ -937,6 +940,8 @@ function Content() {
   const update = store.update;
   const settings = store.settings;
   const primaryVds = controllers.find((c) => c.source === "vds");
+  const hasHeadset = controllers.some((c) => !!c.headset);
+  const activeOutBoost = hasHeadset ? !!settings.headphone_boost : !!settings.speaker_boost;
   const [updating, setUpdating] = React.useState(false);
 
   const onCheckUpdate = async () => {
@@ -950,7 +955,7 @@ function Content() {
           title: "VDS Control",
           body: u?.available
             ? `Nova versao v${u.latest} disponivel!`
-            : `Voce ja esta na versao mais recente (v${u?.current || "1.10.0"}).`,
+            : `Voce ja esta na versao mais recente (v${u?.current || "1.10.1"}).`,
           duration: 4500,
         });
       }
@@ -1345,16 +1350,16 @@ function Content() {
             DFL.ButtonItem,
             {
               layout: "below",
-              description: "Sony oficial: Haptics 100%, Speaker 85% (Kyty 100%), Mic 100%, LED 100%, Overdrive OFF",
+              description: "Sony exato: Speaker 100% (+6 dB), Haptics 100%, Fone P2 100% (0x7F), Mic 100% (0x08), LED 100%, Boost OFF",
               onClick: async () => {
                 const nextSettings = {
                   ...store.settings,
                   speaker_boost: false,
                   speaker_pre_gain: 2,
                   mic_boost: false,
-                  mic_hw_gain: 32,
+                  mic_hw_gain: 8,
                   headphone_boost: false,
-                  headphone_hw_gain: 102,
+                  headphone_hw_gain: 127,
                 };
                 store.settings = nextSettings;
                 store.emit();
@@ -1368,10 +1373,10 @@ function Content() {
                   console.error("VDS Control PS5 defaults settings error", e);
                 }
                 if (controllers.length > 0) {
-                  applyHwAudioGainsApi(2, 102, 32, false).catch(() => {});
+                  applyHwAudioGainsApi(2, 127, 8, false).catch(() => {});
                 }
                 if (audio) {
-                  updateAudioVolumes(85, 100, true);
+                  updateAudioVolumes(100, 100, !hasHeadset);
                   if (audio.mic_source) {
                     updateMicVolume(100);
                   }
@@ -1390,7 +1395,7 @@ function Content() {
                   try {
                     toaster.toast({
                       title: "Padrao PS5 (Sony) aplicado",
-                      body: "Haptics 100% • Speaker 85% (Kyty 100%) • Mic 100% • LED 100% • Overdrive OFF",
+                      body: "Speaker 100% (+6 dB) • Haptics 100% • Fone P2 100% • Mic 100% (0x08) • LED 100% • Boost OFF",
                       duration: 4500,
                     });
                   } catch {}
@@ -1420,19 +1425,23 @@ function Content() {
           DFL.PanelSectionRow,
           null,
           h(DFL.SliderField, {
-            label: "Alto-falante do controle",
-            description: settings.speaker_boost
-              ? `ATENCAO: modo boost ativo (ate 150%) • risco de distorcao${kyty?.installed && settings.sync_kyty_speaker !== false ? ` • Kyty ${kyty.speaker_vol}%` : ""}`
+            label: hasHeadset ? "Fone de ouvido P2 (3,5 mm)" : "Alto-falante do controle",
+            description: activeOutBoost
+              ? hasHeadset
+                ? "ATENCAO: modo boost ativo no fone P2 (ate 150%) • risco de distorcao"
+                : `ATENCAO: modo boost ativo (ate 150%) • risco de distorcao${kyty?.installed && settings.sync_kyty_speaker !== false ? ` • Kyty ${kyty.speaker_vol}%` : ""}`
+              : hasHeadset
+              ? "Padrao Sony exato: DAC P2 100% (0x7F) • teto 100% (0 dB)"
               : kyty?.installed && settings.sync_kyty_speaker !== false
-              ? `Teto Sony: 100% (0 dB) • Kyty nominal (${kyty.speaker_vol}%)`
-              : "Teto Sony: 100% (0 dB, sem distorcao) • toca sininho",
-            value: Math.min(settings.speaker_boost ? 150 : 100, audio.speaker_vol),
+              ? `Padrao Sony exato: 100% (+6 dB) • Kyty nominal (${kyty.speaker_vol}%)`
+              : "Padrao Sony exato: 100% (0 dB / +6 dB DSP) • toca sininho",
+            value: Math.min(activeOutBoost ? 150 : 100, audio.speaker_vol),
             min: 0,
-            max: settings.speaker_boost ? 150 : 100,
+            max: activeOutBoost ? 150 : 100,
             step: 5,
             showValue: true,
             valueSuffix: "%",
-            onChange: (v) => updateAudioVolumes(v, audio.haptics_vol, true),
+            onChange: (v) => updateAudioVolumes(v, audio.haptics_vol, !hasHeadset),
           })
         ),
         h(
@@ -1442,7 +1451,7 @@ function Content() {
             label: "Aumento de ganho (Alto-falante)",
             description: settings.speaker_boost
               ? "ATENCAO: libera pre-amp de hardware ate +21 dB e volume ate 150% — risco de distorcao"
-              : "Desligado — padrao Sony (teto 100% / pre-amp +6 dB)",
+              : "Desligado — padrao Sony exato (volume 100% / pre-amp +6 dB)",
             checked: !!settings.speaker_boost,
             onChange: async (v) => {
               if (!v) {
@@ -1566,12 +1575,12 @@ function Content() {
             h(DFL.ToggleField, {
               label: "Aumento de ganho (Microfone — controle / P2)",
               description: settings.mic_boost
-                ? "ATENCAO: libera ganho de hardware ate 100% e volume ate 150% — pode gerar ruido/clipping"
-                : "Desligado — padrao Sony (ganho DSP 50% / volume 100%)",
+                ? "ATENCAO: libera ganho de hardware ate 64/64 e volume ate 150% — pode gerar ruido/clipping"
+                : "Desligado — padrao Sony exato (ganho DSP 0x08 / volume 100%)",
               checked: !!settings.mic_boost,
               onChange: async (v) => {
                 if (!v) {
-                  applyHwAudioGains({ mic_boost: false, mic_hw_gain: 32 }, false);
+                  applyHwAudioGains({ mic_boost: false, mic_hw_gain: 8 }, false);
                   if ((audio.mic_vol ?? 100) > 100) {
                     updateMicVolume(100);
                   }
@@ -1588,16 +1597,16 @@ function Content() {
             null,
             h(DFL.SliderField, {
               label: "Ganho de hardware (Mic interno / P2)",
-              description: "Pre-amp real do DualSense (atua no mic embutido e no mic do fone P2)",
-              value: Math.round(((settings.mic_hw_gain ?? 32) / 64) * 100),
-              min: 50,
-              max: 100,
-              step: 5,
+              description: "Pre-amp DSP real do DualSense: 8 (padrao Sony) ate 64 (maximo hardware)",
+              value: Math.max(8, Math.min(64, settings.mic_hw_gain ?? 8)),
+              min: 8,
+              max: 64,
+              step: 4,
               showValue: true,
-              valueSuffix: "%",
-              onChange: (pct) =>
+              valueSuffix: "/64",
+              onChange: (val) =>
                 applyHwAudioGains(
-                  { mic_hw_gain: Math.max(32, Math.min(64, Math.round((pct / 100) * 64))) },
+                  { mic_hw_gain: Math.max(8, Math.min(64, Math.round(val))) },
                   false
                 ),
             })
@@ -1640,38 +1649,17 @@ function Content() {
           h(DFL.ToggleField, {
             label: "Aumento de ganho (Fone P2)",
             description: settings.headphone_boost
-              ? "ATENCAO: libera amplificador interno P2 ate 100% — cuidado com volume alto nos ouvidos"
-              : "Desligado — padrao Sony (amplificador P2 em 80%)",
+              ? "ATENCAO: libera ganho acima de 100% (ate 150%) no fone P2 — risco de distorcao ou dano auditivo"
+              : "Desligado — padrao Sony exato (DAC P2 100% / volume ate 100%)",
             checked: !!settings.headphone_boost,
             onChange: async (v) => {
-              if (!v) {
-                applyHwAudioGains({ headphone_boost: false, headphone_hw_gain: 102 }, false);
-              } else {
-                await updateSetting("headphone_boost", true);
+              await updateSetting("headphone_boost", v);
+              if (!v && hasHeadset && audio.speaker_vol > 100) {
+                updateAudioVolumes(100, audio.haptics_vol, false);
               }
             },
           })
-        ),
-        settings.headphone_boost &&
-          h(
-            DFL.PanelSectionRow,
-            null,
-            h(DFL.SliderField, {
-              label: "Ganho de hardware (Fone P2)",
-              description: "Amplificador de hardware 3,5 mm do DualSense (0x66..0x7F)",
-              value: Math.round(((settings.headphone_hw_gain ?? 102) / 127) * 100),
-              min: 80,
-              max: 100,
-              step: 5,
-              showValue: true,
-              valueSuffix: "%",
-              onChange: (pct) =>
-                applyHwAudioGains(
-                  { headphone_hw_gain: Math.max(102, Math.min(127, Math.round((pct / 100) * 127))) },
-                  false
-                ),
-            })
-          )
+        )
       ),
 
     // Section 3: Native vDS Mango Controller Tuning
@@ -1845,7 +1833,7 @@ function Content() {
         null,
         h(DFL.ToggleField, {
           label: "Avisar atualizacoes do plugin",
-          description: `Versao atual: v${update?.current || "1.10.0"}`,
+          description: `Versao atual: v${update?.current || "1.10.1"}`,
           checked: settings.check_plugin_updates !== false,
           onChange: (v) => updateSetting("check_plugin_updates", v),
         })
