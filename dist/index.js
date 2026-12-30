@@ -1249,6 +1249,43 @@ function Content() {
             "Testar barra de LED (glow)"
           )
         ),
+      (controllers.length > 0 || audio) &&
+        h(
+          DFL.PanelSectionRow,
+          null,
+          h(
+            DFL.ButtonItem,
+            {
+              layout: "below",
+              description: "HD-Haptics 100% (0 dB), LED 100% Brilhante, Speaker 75% e Buffer 64",
+              onClick: async () => {
+                if (audio) {
+                  await updateAudioVolumes(75, 100, true);
+                }
+                if (controllers.length > 0) {
+                  const preset =
+                    settings.lightbar_color && settings.lightbar_color !== "off"
+                      ? settings.lightbar_color
+                      : "ps5_blue";
+                  await applyLightbarSynced(preset, 100);
+                }
+                if (primaryVds && primaryVds.audio_buffer !== 64) {
+                  await updateControllerVds(primaryVds, { audio_buffer: 64 });
+                }
+                if (toaster && toaster.toast) {
+                  try {
+                    toaster.toast({
+                      title: "Padrao PS5 aplicado",
+                      body: "HD-Haptics 100% (0 dB) • Speaker 75% • LED 100% (Brilhante) • Buffer 64",
+                      duration: 4500,
+                    });
+                  } catch {}
+                }
+              },
+            },
+            "Aplicar Padrao PS5 (Fabrica)"
+          )
+        ),
       h(
         DFL.PanelSectionRow,
         null,
@@ -1319,6 +1356,7 @@ function Content() {
           null,
           h(DFL.SliderField, {
             label: "Ganho de HD-Haptics (Audio)",
+            description: "Padrao PS5: 100% (0 dB — ganho real do DualSense)",
             value: audio.haptics_vol,
             min: 0,
             max: 100,
@@ -1396,6 +1434,7 @@ function Content() {
           null,
           h(DFL.SliderField, {
             label: "Forca dos HD-Haptics",
+            description: "Apenas Steam Controller emulado (DualSense real usa 100% nativo)",
             value: primaryVds.haptics_strength,
             min: 0,
             max: 100,
@@ -1410,6 +1449,7 @@ function Content() {
           null,
           h(DFL.SliderField, {
             label: "Forca do Rumble (Vibracao)",
+            description: "Apenas Steam Controller emulado (DualSense real usa 100% nativo)",
             value: primaryVds.rumble_strength,
             min: 0,
             max: 100,
@@ -1424,6 +1464,7 @@ function Content() {
           null,
           h(DFL.DropdownItem, {
             label: "Latencia de audio (buffer)",
+            description: "Padrao recomendado: 64 (DualSense e Steam Controller)",
             rgOptions: BUFFER_OPTIONS,
             selectedOption: primaryVds.audio_buffer,
             onChange: (opt) => updateControllerVds(primaryVds, { audio_buffer: opt.data }),
@@ -1434,6 +1475,7 @@ function Content() {
           null,
           h(DFL.DropdownItem, {
             label: "Clique do touchpad",
+            description: "Apenas Steam Controller emulado",
             rgOptions: PAD_CLICK_OPTIONS,
             selectedOption: primaryVds.pad_click,
             onChange: (opt) => updateControllerVds(primaryVds, { pad_click: opt.data }),

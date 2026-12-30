@@ -27,7 +27,7 @@ UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
 GITHUB_REPO = "Snk-B/decky-vds-control"
-PLUGIN_VERSION = "1.7.0"
+PLUGIN_VERSION = "1.8.0"
 
 _HID_POWER_CACHE = {"ts": 0.0, "data": {}}
 _HID_POWER_TTL = 10.0
