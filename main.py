@@ -27,7 +27,7 @@ UPDATE_CACHE_FILE = os.path.join(SETTINGS_DIR, "update_cache.json")
 CHIME_WAV_FILE = os.path.join(SETTINGS_DIR, "chime.wav")
 VDS_SOCK = "/run/vdsd.sock"
 GITHUB_REPO = "Snk-B/decky-vds-control"
-PLUGIN_VERSION = "1.8.0"
+PLUGIN_VERSION = "1.9.0"
 
 _HID_POWER_CACHE = {"ts": 0.0, "data": {}}
 _HID_POWER_TTL = 10.0
@@ -80,6 +80,8 @@ DEFAULT_SETTINGS = {
     "auto_switch_headphone": True,     # Auto-route audio to DualSense P2 when headset plugged in
     "sync_kyty_speaker": True,         # Sync DualSense speaker volume with KytyPS5-Native (if installed)
     "sync_kyty_lightbar": True,        # Sync DualSense lightbar brightness with KytyPS5-Native (if installed)
+    "speaker_boost": False,            # Allow speaker volume above Sony 100% (0 dB) spec
+    "mic_boost": False,                # Allow microphone volume above Sony 100% (0 dB) spec
     "check_plugin_updates": True,      # Notify & allow 1-click self-update from GitHub Releases
 }
 
@@ -458,15 +460,18 @@ def _get_dualsense_sink_info():
             default_sink = def_proc.stdout.decode("utf-8", errors="replace").strip() if def_proc.returncode == 0 else ""
             mic_source = ""
             mic_muted = False
+            mic_vol = 100
             src_proc = _run_as_audio_user(["/usr/bin/pactl", "list", "sources"], timeout=2)
             if src_proc.returncode == 0:
                 for sblk in src_proc.stdout.decode("utf-8", errors="replace").split("Source #")[1:]:
                     if "DualSense" in sblk and ".monitor" not in sblk:
                         ms = re.search(r"Name:\s*(\S+)", sblk)
                         mm = re.search(r"Mute:\s*(yes|no)", sblk)
+                        mv = re.search(r"Volume:[^\n]*?/\s*(\d+)%", sblk)
                         if ms:
                             mic_source = ms.group(1)
                             mic_muted = (mm.group(1) == "yes") if mm else False
+                            mic_vol = int(mv.group(1)) if mv else 100
                             break
             return {
                 "sink": sink_name,
@@ -476,6 +481,7 @@ def _get_dualsense_sink_info():
                 "headphone_default": (default_sink == sink_name),
                 "mic_source": mic_source,
                 "mic_enabled": (not mic_muted),
+                "mic_vol": mic_vol,
             }
     except Exception as e:
         decky.logger.warning(f"VDS Control: pactl read error: {e}")
@@ -825,6 +831,17 @@ def _set_mic_enabled_sync(enabled):
     return {"ok": r.returncode == 0, "mic_enabled": bool(enabled)}
 
 
+def _set_mic_volume_sync(mic_vol):
+    cfg = _read_settings_snapshot()
+    max_mv = 150 if cfg.get("mic_boost", False) else 100
+    mv = max(0, min(max_mv, int(mic_vol)))
+    info = _get_dualsense_sink_info()
+    if not info or not info.get("mic_source"):
+        return {"ok": False, "error": "Microfone do DualSense nao encontrado"}
+    r = _run_as_audio_user(["/usr/bin/pactl", "set-source-volume", info["mic_source"], f"{mv}%"], timeout=2)
+    return {"ok": r.returncode == 0, "mic_vol": mv}
+
+
 def _move_streams_to_sink(target_sink, to_dualsense=False):
     """Move active PipeWire sink-inputs to target_sink (keeping 4ch DualSense HD-Haptics streams on controller)."""
     proc = _run_as_audio_user(["/usr/bin/pactl", "list", "short", "sink-inputs"], timeout=2)
@@ -1107,11 +1124,26 @@ def _update_saved_lightbar_brightness_sync(pct):
         return merged
 
 
+def _map_speaker_to_kyty(sp):
+    """Keep Kyty at nominal 100% (0 dB) within Sony's 0-100% range; apply extra boost only above 100%."""
+    return 100 if sp <= 100 else min(200, 100 + (sp - 100) * 2)
+
+
+def _map_kyty_to_speaker(kv, boost_enabled):
+    if kv <= 100:
+        return max(0, min(100, int(kv)))
+    if boost_enabled:
+        return min(150, 100 + int(round((kv - 100) / 2)))
+    return 100
+
+
 def _set_dualsense_volumes_sync(speaker_vol, haptics_vol, play_chime=False, sync_kyty=False):
     info = _get_dualsense_sink_info()
     if not info:
         return {"ok": False, "error": "DualSense audio sink not found"}
-    sp = max(0, min(150, int(speaker_vol)))
+    cfg = _read_settings_snapshot()
+    max_sp = 150 if cfg.get("speaker_boost", False) else 100
+    sp = max(0, min(max_sp, int(speaker_vol)))
     hp = max(0, min(100, int(haptics_vol)))
     try:
         _run_as_audio_user(["/usr/bin/pactl", "set-sink-mute", info["sink"], "0"], timeout=2)
@@ -1131,7 +1163,7 @@ def _set_dualsense_volumes_sync(speaker_vol, haptics_vol, play_chime=False, sync
         if sync_kyty:
             kyty_info = _get_kyty_speaker_info_sync()
             if kyty_info.get("installed"):
-                kyty_vol = max(0, min(200, int(round(sp * 2))))
+                kyty_vol = _map_speaker_to_kyty(sp)
                 kyty_res = _set_kyty_speaker_vol_sync(kyty_vol)
         if res.returncode == 0 and play_chime and sp > 0:
             _play_speaker_chime_sync(info["sink"], info.get("serial", ""))
@@ -1717,16 +1749,17 @@ class Plugin:
                     elif mtime > last_kyty_mtime and mtime > (_LAST_SELF_KYTY_MTIME + 0.05):
                         kyty = await asyncio.to_thread(_get_kyty_speaker_info_sync)
                         if sync_kyty:
-                            mapped_vol = max(0, min(100, int(round(kyty.get("speaker_vol", 100) / 2))))
+                            kv = int(kyty.get("speaker_vol", 100))
+                            mapped_vol = _map_kyty_to_speaker(kv, bool(cfg.get("speaker_boost", False)))
                             sink = await asyncio.to_thread(_get_dualsense_sink_info)
-                            if sink and abs(int(sink.get("speaker_vol", 50)) - mapped_vol) >= 2:
+                            if sink and abs(int(sink.get("speaker_vol", 85)) - mapped_vol) >= 2:
                                 decky.logger.info(
-                                    f"VDS Control: syncing Kyty speaker_volume={kyty.get('speaker_vol')} -> PipeWire {mapped_vol}%"
+                                    f"VDS Control: syncing Kyty speaker_volume={kv} -> PipeWire {mapped_vol}%"
                                 )
                                 await asyncio.to_thread(
                                     _set_dualsense_volumes_sync,
                                     mapped_vol,
-                                    int(sink.get("haptics_vol", 90)),
+                                    int(sink.get("haptics_vol", 100)),
                                     False,
                                     False,
                                 )
@@ -1809,6 +1842,9 @@ class Plugin:
 
     async def set_mic_enabled(self, enabled):
         return await asyncio.to_thread(_set_mic_enabled_sync, enabled)
+
+    async def set_mic_volume(self, mic_vol):
+        return await asyncio.to_thread(_set_mic_volume_sync, mic_vol)
 
     async def set_headphone_default(self, enabled):
         return await asyncio.to_thread(_set_headphone_default_sync, enabled)

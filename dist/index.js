@@ -37,6 +37,7 @@ const setKytyLightBrightnessApi = callable("set_kyty_light_brightness");
 const flashLowBatteryLedApi = callable("flash_low_battery_led");
 const testAdaptiveTriggersApi = callable("test_adaptive_triggers");
 const setMicEnabledApi = callable("set_mic_enabled");
+const setMicVolumeApi = callable("set_mic_volume");
 const setHeadphoneDefaultApi = callable("set_headphone_default");
 const attachControllerApi = callable("attach_controller");
 const installOrStartVdsApi = callable("install_or_start_vds");
@@ -69,6 +70,8 @@ const store = {
     auto_switch_headphone: true,
     sync_kyty_speaker: true,
     sync_kyty_lightbar: true,
+    speaker_boost: false,
+    mic_boost: false,
     check_plugin_updates: true,
   },
   steamLedSynced: false,
@@ -498,24 +501,49 @@ function applyLightbarSynced(preset, brightnessPct) {
 }
 
 let audioDebounceTimer = null;
+function mapSpeakerToKyty(speakerVol) {
+  return speakerVol <= 100 ? 100 : Math.min(200, 100 + (speakerVol - 100) * 2);
+}
+
 function updateAudioVolumes(speakerVol, hapticsVol, playChime) {
+  const maxSp = store.settings.speaker_boost ? 150 : 100;
+  const sp = Math.max(0, Math.min(maxSp, Math.round(speakerVol)));
+  const hp = Math.max(0, Math.min(100, Math.round(hapticsVol)));
   const syncKyty = !!(store.kyty?.installed && store.settings.sync_kyty_speaker !== false);
   if (store.audio) {
-    store.audio = { ...store.audio, speaker_vol: speakerVol, haptics_vol: hapticsVol };
+    store.audio = { ...store.audio, speaker_vol: sp, haptics_vol: hp };
   }
   if (syncKyty && store.kyty) {
-    store.kyty = { ...store.kyty, speaker_vol: Math.max(0, Math.min(200, Math.round(speakerVol * 2))) };
+    store.kyty = { ...store.kyty, speaker_vol: mapSpeakerToKyty(sp) };
   }
   store.emit();
   if (audioDebounceTimer) clearTimeout(audioDebounceTimer);
   audioDebounceTimer = setTimeout(async () => {
     try {
-      const res = await setAudioVolumesApi(speakerVol, hapticsVol, !!playChime, syncKyty);
+      const res = await setAudioVolumesApi(sp, hp, !!playChime, syncKyty);
       if (res?.kyty?.mtime) {
         store.lastKytyMtime = res.kyty.mtime;
       }
     } catch (e) {
       console.error("VDS Control setAudioVolumes error", e);
+    }
+  }, 180);
+}
+
+let micVolDebounceTimer = null;
+function updateMicVolume(vol) {
+  const maxMv = store.settings.mic_boost ? 150 : 100;
+  const mv = Math.max(0, Math.min(maxMv, Math.round(vol)));
+  if (store.audio) {
+    store.audio = { ...store.audio, mic_vol: mv };
+    store.emit();
+  }
+  if (micVolDebounceTimer) clearTimeout(micVolDebounceTimer);
+  micVolDebounceTimer = setTimeout(async () => {
+    try {
+      await setMicVolumeApi(mv);
+    } catch (e) {
+      console.error("VDS Control setMicVolume error", e);
     }
   }, 180);
 }
@@ -1205,8 +1233,8 @@ function Content() {
             label: "Brilho da barra de LED",
             description:
               kyty?.installed && settings.sync_kyty_lightbar !== false
-                ? `Sincronizado com Steam e KytyPS5 (${kyty.light_brightness ?? 100}%)`
-                : "Sincronizado com as configuracoes da Steam",
+                ? `PS5: 25% Escuro • 50% Medio • 100% Brilhante • Kyty (${kyty.light_brightness ?? 100}%)`
+                : "Padrao Sony: 25% Escuro • 50% Medio • 100% Brilhante",
             value: settings.lightbar_brightness ?? 100,
             min: 0,
             max: 100,
@@ -1257,26 +1285,41 @@ function Content() {
             DFL.ButtonItem,
             {
               layout: "below",
-              description: "HD-Haptics 100% (0 dB), LED 100% Brilhante, Speaker 75% e Buffer 64",
+              description: "Sony oficial: Haptics 100%, Speaker 85% (Kyty 100%), Mic 100%, LED 100%, Overdrive OFF",
               onClick: async () => {
+                const nextSettings = { ...store.settings, speaker_boost: false, mic_boost: false };
+                store.settings = nextSettings;
+                store.emit();
+                try {
+                  const saved = await setSettingsApi(nextSettings);
+                  if (saved && typeof saved === "object") {
+                    store.settings = { ...store.settings, ...saved };
+                    store.emit();
+                  }
+                } catch (e) {
+                  console.error("VDS Control PS5 defaults settings error", e);
+                }
                 if (audio) {
-                  await updateAudioVolumes(75, 100, true);
+                  updateAudioVolumes(85, 100, true);
+                  if (audio.mic_source) {
+                    updateMicVolume(100);
+                  }
                 }
                 if (controllers.length > 0) {
                   const preset =
                     settings.lightbar_color && settings.lightbar_color !== "off"
                       ? settings.lightbar_color
                       : "ps5_blue";
-                  await applyLightbarSynced(preset, 100);
+                  applyLightbarSynced(preset, 100);
                 }
                 if (primaryVds && primaryVds.audio_buffer !== 64) {
-                  await updateControllerVds(primaryVds, { audio_buffer: 64 });
+                  updateControllerVds(primaryVds, { audio_buffer: 64 });
                 }
                 if (toaster && toaster.toast) {
                   try {
                     toaster.toast({
-                      title: "Padrao PS5 aplicado",
-                      body: "HD-Haptics 100% (0 dB) • Speaker 75% • LED 100% (Brilhante) • Buffer 64",
+                      title: "Padrao PS5 (Sony) aplicado",
+                      body: "Haptics 100% • Speaker 85% (Kyty 100%) • Mic 100% • LED 100% • Overdrive OFF",
                       duration: 4500,
                     });
                   } catch {}
@@ -1307,17 +1350,39 @@ function Content() {
           null,
           h(DFL.SliderField, {
             label: "Alto-falante do controle",
-            description:
-              kyty?.installed && settings.sync_kyty_speaker !== false
-                ? `Toca um sininho ao ajustar • KytyPS5 sincronizado (${kyty.speaker_vol}%)`
-                : "Toca um sininho no controle ao ajustar",
-            value: audio.speaker_vol,
+            description: settings.speaker_boost
+              ? `ATENCAO: modo boost ativo (ate 150%) • risco de distorcao${kyty?.installed && settings.sync_kyty_speaker !== false ? ` • Kyty ${kyty.speaker_vol}%` : ""}`
+              : kyty?.installed && settings.sync_kyty_speaker !== false
+              ? `Teto Sony: 100% (0 dB) • Kyty nominal (${kyty.speaker_vol}%)`
+              : "Teto Sony: 100% (0 dB, sem distorcao) • toca sininho",
+            value: Math.min(settings.speaker_boost ? 150 : 100, audio.speaker_vol),
             min: 0,
-            max: 150,
+            max: settings.speaker_boost ? 150 : 100,
             step: 5,
             showValue: true,
             valueSuffix: "%",
             onChange: (v) => updateAudioVolumes(v, audio.haptics_vol, true),
+          })
+        ),
+        h(
+          DFL.PanelSectionRow,
+          null,
+          h(DFL.ToggleField, {
+            label: "Aumento de ganho (Alto-falante)",
+            description: settings.speaker_boost
+              ? "ATENCAO: acima de 100% ultrapassa a especificacao — risco de distorcao ou desgaste do alto-falante"
+              : "Desligado — padrao Sony (teto 100% / 0 dB, sem distorcao)",
+            checked: !!settings.speaker_boost,
+            onChange: async (v) => {
+              await updateSetting("speaker_boost", v);
+              if (
+                !v &&
+                (audio.speaker_vol > 100 ||
+                  (kyty?.installed && settings.sync_kyty_speaker !== false && (kyty.speaker_vol ?? 100) > 100))
+              ) {
+                updateAudioVolumes(Math.min(100, audio.speaker_vol), audio.haptics_vol, false);
+              }
+            },
           })
         ),
         kyty?.installed &&
@@ -1328,7 +1393,7 @@ function Content() {
               label: "Sincronizar alto-falante com KytyPS5",
               description:
                 settings.sync_kyty_speaker !== false
-                  ? `Automatico — KytyPS5 em ${kyty.speaker_vol}% (ajusta os dois juntos)`
+                  ? `Automatico — KytyPS5 em ${kyty.speaker_vol}% (0 dB ate 100% no slider)`
                   : "Desligado — controle independente do KytyPS5 abaixo",
               checked: settings.sync_kyty_speaker !== false,
               onChange: (v) => updateSetting("sync_kyty_speaker", v),
@@ -1387,6 +1452,42 @@ function Content() {
                 store.audio = { ...store.audio, mic_enabled: v };
                 store.emit();
                 await setMicEnabledApi(v);
+              },
+            })
+          ),
+        audio.mic_source &&
+          h(
+            DFL.PanelSectionRow,
+            null,
+            h(DFL.SliderField, {
+              label: "Volume do microfone",
+              description: settings.mic_boost
+                ? "ATENCAO: modo boost ativo (ate 150%) • pode gerar ruido/clipping"
+                : "Padrao PS5: 100% (0 dB, sem ganho artificial)",
+              value: Math.min(settings.mic_boost ? 150 : 100, audio.mic_vol ?? 100),
+              min: 0,
+              max: settings.mic_boost ? 150 : 100,
+              step: 5,
+              showValue: true,
+              valueSuffix: "%",
+              onChange: (v) => updateMicVolume(v),
+            })
+          ),
+        audio.mic_source &&
+          h(
+            DFL.PanelSectionRow,
+            null,
+            h(DFL.ToggleField, {
+              label: "Aumento de ganho (Microfone)",
+              description: settings.mic_boost
+                ? "ATENCAO: acima de 100% pode gerar ruido/clipping no microfone"
+                : "Desligado — padrao Sony (teto 100% / 0 dB)",
+              checked: !!settings.mic_boost,
+              onChange: async (v) => {
+                await updateSetting("mic_boost", v);
+                if (!v && (audio.mic_vol ?? 100) > 100) {
+                  updateMicVolume(100);
+                }
               },
             })
           ),
